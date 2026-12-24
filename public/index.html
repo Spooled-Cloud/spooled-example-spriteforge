@@ -127,7 +127,7 @@
         <div class="stage">
           <div class="stage-head">
             <span class="stage-label">Live stage</span>
-            <span class="preview-status" id="preview-status">Ready</span>
+            <span class="preview-status" id="preview-status" role="status">Ready</span>
           </div>
           <div class="stage-frame">
             <div class="preview-container">
@@ -322,8 +322,8 @@
             </p>
             <p class="here">
               <span class="here-label">In this demo</span>
-              Defaults: <strong>8</strong> frame workers, <strong>2</strong> assemble workers, and
-              <strong>1</strong> public-sprite worker (overridable via env). They claim jobs with leases and heartbeats.
+              Three workers: the frame worker runs <strong>8</strong> jobs at a time, the assemble worker <strong>2</strong>, and
+              the public-sprite worker <strong>1</strong> (overridable via env). They claim jobs with leases and heartbeats.
             </p>
           </article>
 
@@ -427,7 +427,7 @@
             </li>
             <li>
               <strong>Open Events</strong>
-              <span>State changes stream in as they happen (with reconcile as backup).</span>
+              <span>Results, failures and retries stream in as they happen (with reconcile as backup).</span>
             </li>
           </ol>
         </div>

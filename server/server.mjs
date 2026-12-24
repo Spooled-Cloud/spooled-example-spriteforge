@@ -4,16 +4,26 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
+import { pipeline } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
 
-import { SpooledClient, SpooledRealtime, SpooledWorker } from "@spooled/sdk";
+import { SpooledClient, SpooledError, SpooledWorker } from "@spooled/sdk";
 
-import { generateFrame, PALETTES, getPaletteByName } from "./spriteforge.mjs";
 import {
+  ANIMATIONS,
+  generateFrame,
+  getPaletteByName,
+  PALETTES,
+} from "./spriteforge.mjs";
+import {
+  addressKey,
+  apiProblem,
   createSseLimiter,
   featureDisabledInfo,
   getClientIp as clientIpFrom,
   isInsideDir,
   normalizeSessionId,
+  parseHeaderName,
   parseIntEnv,
   parseTrustProxy,
   resolveContentSecurityPolicy,
@@ -21,6 +31,10 @@ import {
   securityHeaders,
   sessionIdProblem,
 } from "./guards.mjs";
+import { createForgeBook } from "./forges.mjs";
+import { createBuckets, createForgeLimiter } from "./limits.mjs";
+import { keepRealtime } from "./realtime.mjs";
+import { syncSchedule } from "./schedule.mjs";
 import {
   createErrorLogLimiter,
   missingWorkers,
@@ -62,9 +76,8 @@ if (!SPOOLED_API_KEY) {
   process.exit(1);
 }
 
-// How often to run a health check that verifies API connectivity
-const HEALTH_CHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
-// How many consecutive health check failures before auto-restart
+// /health turns 503 after this many failed API checks in a row
+const HEALTH_CHECK_INTERVAL_MS = 30_000;
 const MAX_HEALTH_CHECK_FAILURES = 3;
 
 const SPOOLED_BASE_URL =
@@ -77,16 +90,21 @@ const QUEUE_PUBLIC = process.env.QUEUE_PUBLIC || "spriteforge-public";
 
 const ENABLE_PUBLIC_SCHEDULE =
   (process.env.ENABLE_PUBLIC_SCHEDULE || "true").toLowerCase() === "true";
-const PUBLIC_SCHEDULE_NAME =
-  process.env.PUBLIC_SCHEDULE_NAME || "spriteforge-public-sprite";
-const PUBLIC_SCHEDULE_CRON = process.env.PUBLIC_SCHEDULE_CRON || "0 * * * * *";
-const PUBLIC_SCHEDULE_TIMEZONE = process.env.PUBLIC_SCHEDULE_TIMEZONE || "UTC";
-const PUBLIC_SCHEDULE_PAYLOAD_TEMPLATE = {
-  kind: "publicSprite",
-  animation: "dance",
-  frameCount: 8,
-  width: 24,
-  height: 24,
+const PUBLIC_SCHEDULE = {
+  name: process.env.PUBLIC_SCHEDULE_NAME || "spriteforge-public-sprite",
+  description: "SpriteForge demo: generate a new public sprite periodically",
+  cronExpression: process.env.PUBLIC_SCHEDULE_CRON || "0 * * * * *",
+  timezone: process.env.PUBLIC_SCHEDULE_TIMEZONE || "UTC",
+  queueName: QUEUE_PUBLIC,
+  payloadTemplate: {
+    kind: "publicSprite",
+    animation: "dance",
+    frameCount: 8,
+    width: 24,
+    height: 24,
+  },
+  maxRetries: 3,
+  timeoutSeconds: 60,
 };
 
 const WORKER_CONCURRENCY_FRAMES = Number(
@@ -99,11 +117,16 @@ const WORKER_CONCURRENCY_PUBLIC = Number(
   process.env.WORKER_CONCURRENCY_PUBLIC || 1,
 );
 
-// Trust cf-connecting-ip / x-real-ip / x-forwarded-for for the per-IP limits.
-// Keep it on behind Cloudflare or an ingress; set TRUST_PROXY=false (also 0,
-// no, off) when the port is reachable directly (otherwise any caller can pick
-// its own "IP"). Blank keeps the default (on).
+// Whose address the per-visitor limits count. Behind a proxy it is in a header,
+// and anybody can send a header, so name the one your proxy always overwrites:
+// cf-connecting-ip for Cloudflare, x-real-ip for ingress-nginx. Without a name
+// the usual headers count on connections from a private address only.
+// TRUST_PROXY=false (0, no, off) ignores all headers: for a port that visitors
+// reach directly.
 const TRUST_PROXY = parseTrustProxy(process.env.TRUST_PROXY);
+const TRUSTED_CLIENT_IP_HEADER = parseHeaderName(
+  process.env.TRUSTED_CLIENT_IP_HEADER,
+);
 
 // Live (SSE) connection caps: per process and per client IP. The per-IP cap is
 // 30 rather than 10 because many visitors share one address (office / campus /
@@ -149,167 +172,145 @@ const WORKER_SHUTDOWN_TIMEOUT_MS = parseIntEnv(
 );
 
 // Job retention: jobs expire after this duration (default 24 hours for demo)
-const JOB_RETENTION_HOURS = Number(process.env.JOB_RETENTION_HOURS || 24);
+const JOB_RETENTION_HOURS =
+  clampNum(Number(process.env.JOB_RETENTION_HOURS || 24), 0, 24 * 365) || 24;
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_FRAMES = 12;
 
-// How often to clean up in-memory session mappings (10 minutes)
-const SESSION_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
-// Maximum age for session mappings before cleanup (1 hour)
-const SESSION_MAPPING_MAX_AGE_MS = 60 * 60 * 1000;
+// What all visitors together may use (see limits.mjs). On a Starter plan, which
+// allows 5 workflows at a time and 10,000 jobs a day, set 5 and 8000.
+const forgeLimiter = createForgeLimiter({
+  maxActive: parseIntEnv(process.env.MAX_ACTIVE_FORGES, 16, 1),
+  // 260: a visitor's share has to hold one sprite of the largest size.
+  jobsPerDay: parseIntEnv(process.env.MAX_FORGE_JOBS_PER_DAY, 50_000, 260),
+});
+// The page asks once a second while a sprite is in the making, and an office
+// or a school shares one address.
+const statusLimiter = createBuckets({ capacity: 60, perSec: 30 });
+
+// A sprite takes seconds. One that is not done by then is cancelled.
+const FORGE_DEADLINE_MS = 5 * 60 * 1000;
+// Workflow names begin with this: how leftovers of an earlier run are found.
+const WORKFLOW_NAME_PREFIX = "spriteforge-";
+
+const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+// How long a page can still ask for a sprite that is done
+const FORGE_MAX_AGE_MS = 60 * 60 * 1000;
 
 // ---- In-memory session/event plumbing (demo-focused) ----
 
 /** @type {Map<string, Set<import('node:http').ServerResponse>>} */
 const sseClientsBySession = new Map();
 
-/** @type {Map<string, { sessionId: string, createdAt: number }>} */
-const jobIdToSession = new Map();
-
-/** @type {Map<string, string>} */
-const jobIdToKey = new Map();
-
-/** @type {Map<string, { sessionId: string, createdAt: number }>} */
-const workflowIdToSession = new Map();
-
 let lastPublicSprite = null;
+
+/** Set on SIGTERM / SIGINT: nothing new is started any more. */
+let stopping = false;
 
 // Stats for monitoring
 const stats = {
   totalWorkflows: 0,
   totalJobs: 0,
   cleanedMappings: 0,
+  cancelledLeftovers: 0,
   healthCheckFailures: 0,
   lastHealthCheckAt: null,
   lastHealthCheckStatus: "unknown",
-  circuitBreakerState: "unknown",
   workers: {},
 };
 
-/**
- * Periodic health check that verifies API connectivity.
- * If the API becomes unreachable, this can trigger alerts or auto-recovery.
- */
-async function runHealthCheckOnce() {
+/** Ask the API whether it is there and takes our key. */
+async function checkApi() {
   try {
-    // Try to list queues as a lightweight health check
     await client.queues.list();
-
-    stats.lastHealthCheckAt = nowIso();
     stats.lastHealthCheckStatus = "healthy";
     stats.healthCheckFailures = 0;
-
-    // Also check circuit breaker state
-    try {
-      const cbStats = client.getCircuitBreakerStats();
-      stats.circuitBreakerState = cbStats.state;
-
-      // Log if circuit breaker is not in normal state
-      if (cbStats.state !== "CLOSED") {
-        // eslint-disable-next-line no-console
-        console.warn(
-          `[health] Circuit breaker state: ${cbStats.state}, failures: ${cbStats.failureCount}`,
-        );
-      }
-    } catch {
-      // SDK might not expose this, ignore
-    }
   } catch (err) {
     stats.healthCheckFailures++;
-    stats.lastHealthCheckAt = nowIso();
-    stats.lastHealthCheckStatus = `failed: ${err?.message || err}`;
-
-    // eslint-disable-next-line no-console
-    console.error(
-      `[health] API health check failed (${stats.healthCheckFailures}/${MAX_HEALTH_CHECK_FAILURES}):`,
-      err?.message || err,
-    );
-
-    // If we've failed too many times, try to reset the circuit breaker
-    if (stats.healthCheckFailures >= MAX_HEALTH_CHECK_FAILURES) {
+    // /health is public: the details are for the log.
+    stats.lastHealthCheckStatus = [401, 403].includes(err?.statusCode)
+      ? "key refused"
+      : "unreachable";
+    if (stats.healthCheckFailures === 1) {
       // eslint-disable-next-line no-console
-      console.warn(
-        "[health] Too many consecutive failures, attempting circuit breaker reset...",
-      );
-      try {
-        client.resetCircuitBreaker();
-        // eslint-disable-next-line no-console
-        console.log("[health] Circuit breaker reset");
-      } catch {
-        // ignore
-      }
-
-      // Also restart realtime connection
-      scheduleRealtimeRestart();
+      console.error("[health] the API check failed:", err?.message || err);
     }
+  }
+  stats.lastHealthCheckAt = nowIso();
+}
+
+async function keepCheckingApi() {
+  while (!stopping) {
+    await checkApi();
+    await sleep(HEALTH_CHECK_INTERVAL_MS, undefined, { ref: false });
   }
 }
 
-function startHealthCheck() {
-  // Fire immediately so /health is not "unknown" for the first interval after boot
-  runHealthCheckOnce().catch(() => {});
-  setInterval(() => {
-    runHealthCheckOnce().catch(() => {});
-  }, HEALTH_CHECK_INTERVAL_MS);
-
-  // eslint-disable-next-line no-console
-  console.log(
-    `[health] Health check started (interval: ${HEALTH_CHECK_INTERVAL_MS / 1000}s)`,
-  );
+/**
+ * What an earlier run of this server or a visitor who left has not finished:
+ * workflows nobody waits for are cancelled, and jobs that failed for good are
+ * removed after the retention time. Jobs that are done stay until the plan's
+ * retention removes them.
+ */
+async function cleanUpLeftovers() {
+  for (const status of ["pending", "running"]) {
+    for (let more = true; more && !stopping; ) {
+      const page = await client.workflows.list({ status, limit: 100 });
+      const left = page.filter(
+        ({ id, name, createdAt }) =>
+          name.startsWith(WORKFLOW_NAME_PREFIX) &&
+          Date.now() - Date.parse(createdAt) > FORGE_DEADLINE_MS &&
+          !forgeBook.knows(id),
+      );
+      let cancelled = 0;
+      for (const { id } of left) {
+        // One that ended in the meantime cannot be cancelled: go on.
+        await client.workflows.cancel(id).then(() => cancelled++, () => {});
+      }
+      stats.cancelledLeftovers += cancelled;
+      more = page.length === 100 && cancelled > 0;
+    }
+  }
+  for (const queueName of [QUEUE_FRAMES, QUEUE_ASSEMBLE, QUEUE_PUBLIC]) {
+    await client.jobs.dlq.purge({
+      queueName,
+      olderThan: new Date(Date.now() - JOB_RETENTION_HOURS * 60 * 60 * 1000),
+      confirm: true,
+    });
+  }
 }
 
-/**
- * Periodically clean up old session mappings to prevent memory leaks
- * when many users test the demo.
- */
-function startSessionCleanup() {
-  setInterval(() => {
-    const now = Date.now();
-    const cutoff = now - SESSION_MAPPING_MAX_AGE_MS;
-    let cleaned = 0;
-
-    for (const [jobId, entry] of jobIdToSession) {
-      if (entry.createdAt < cutoff) {
-        jobIdToSession.delete(jobId);
-        jobIdToKey.delete(jobId);
-        cleaned++;
-      }
-    }
-
-    for (const [workflowId, entry] of workflowIdToSession) {
-      if (entry.createdAt < cutoff) {
-        workflowIdToSession.delete(workflowId);
-        cleaned++;
-      }
-    }
-
-    // Evict stale rate-limit buckets so the map doesn't grow unboundedly
-    // with unique IPs over time.
-    for (const [ip, bucket] of ipBuckets) {
-      if (bucket.last < cutoff) {
-        ipBuckets.delete(ip);
-        cleaned++;
-      }
-    }
-
-    if (cleaned > 0) {
-      stats.cleanedMappings += cleaned;
-      // eslint-disable-next-line no-console
-      console.log(
-        `[cleanup] Removed ${cleaned} stale session/rate-limit mappings (total cleaned: ${stats.cleanedMappings})`,
-      );
-    }
-  }, SESSION_CLEANUP_INTERVAL_MS);
+/** Remove what is over, here and in Spooled. */
+function cleanUp() {
+  const forgotten = forgeBook.forget(FORGE_MAX_AGE_MS);
+  forgeLimiter.sweep();
+  statusLimiter.sweep();
+  if (forgotten > 0) {
+    stats.cleanedMappings += forgotten;
+    // eslint-disable-next-line no-console
+    console.log(`[cleanup] Forgot ${forgotten} jobs of finished sprites`);
+  }
+  cleanUpLeftovers().catch((err) => {
+    // eslint-disable-next-line no-console
+    console.warn("[cleanup] Could not clean up in Spooled:", err?.message || err);
+  });
 }
 
 function nowIso() {
   return new Date().toISOString();
 }
 
+// A reader that does not read: its connection is closed instead of the events
+// piling up in memory. A browser connects again by itself.
+const MAX_SSE_BACKLOG_BYTES = 1024 * 1024;
+
 function sseWrite(res, eventName, data) {
-  res.write(`event: ${eventName}\n`);
-  res.write(`data: ${JSON.stringify(data)}\n\n`);
+  if (res.writableLength > MAX_SSE_BACKLOG_BYTES) {
+    res.destroy();
+    return;
+  }
+  res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 function broadcastSession(sessionId, eventName, data) {
@@ -326,43 +327,9 @@ function broadcastAll(eventName, data) {
   }
 }
 
-function getClientIp(req) {
-  return clientIpFrom(req, TRUST_PROXY);
-}
-
-// Very small in-memory rate limiter (good enough for a public demo)
-/** @type {Map<string, { tokens: number; last: number }>} */
-const ipBuckets = new Map();
-
-function rateLimitOrThrow(ip, { capacity, refillPerSec }) {
-  const now = Date.now();
-  const state = ipBuckets.get(ip) ?? { tokens: capacity, last: now };
-  const elapsed = Math.max(0, (now - state.last) / 1000);
-  state.tokens = Math.min(capacity, state.tokens + elapsed * refillPerSec);
-  state.last = now;
-  if (state.tokens < 1) {
-    throw Object.assign(new Error("rate_limited"), { statusCode: 429 });
-  }
-  state.tokens -= 1;
-  ipBuckets.set(ip, state);
-}
-
-async function mapLimit(items, limit, fn) {
-  const arr = Array.isArray(items) ? items : [];
-  const n = Math.max(1, Math.floor(limit || 1));
-  const results = new Array(arr.length);
-  let next = 0;
-
-  const workers = new Array(Math.min(n, arr.length)).fill(0).map(async () => {
-    while (true) {
-      const i = next++;
-      if (i >= arr.length) break;
-      results[i] = await fn(arr[i], i);
-    }
-  });
-
-  await Promise.all(workers);
-  return results;
+/** The visitor as the limits count them: an IPv4 address or an IPv6 network. */
+function visitorOf(req) {
+  return addressKey(clientIpFrom(req, TRUST_PROXY, TRUSTED_CLIENT_IP_HEADER));
 }
 
 async function readJson(req) {
@@ -460,11 +427,7 @@ function contentTypeFor(filePath) {
 }
 
 /** GET serves the file; HEAD answers the same status and headers, no body. */
-function serveStatic(req, res) {
-  const url = new URL(
-    req.url ?? "/",
-    `http://${req.headers.host || "localhost"}`,
-  );
+function serveStatic(req, res, url) {
   const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
 
   const filePath = safeJoinPublic(pathname);
@@ -484,7 +447,13 @@ function serveStatic(req, res) {
     res.end();
     return;
   }
-  createReadStream(filePath).pipe(res);
+  // A visitor who leaves in the middle must not leave the file open.
+  pipeline(createReadStream(filePath), res, (err) => {
+    if (err && err.code !== "ERR_STREAM_PREMATURE_CLOSE") {
+      // eslint-disable-next-line no-console
+      console.warn(`[http] ${url.pathname}:`, err.message);
+    }
+  });
 }
 
 // ---- Spooled wiring ----
@@ -501,9 +470,7 @@ const client = new SpooledClient({
   },
 });
 
-async function sleep(ms) {
-  await new Promise((r) => setTimeout(r, ms));
-}
+const forgeBook = createForgeBook({ client, deadlineMs: FORGE_DEADLINE_MS });
 
 function seededFloat(seed) {
   const h = crypto.createHash("sha256").update(seed).digest();
@@ -523,7 +490,7 @@ const workerErrorLog = createErrorLogLimiter({ every: 100, summaryMs: 60_000 });
  * start() failed refuses a second start, so every retry needs a new instance.
  * `workerId` undefined means "let the API generate one".
  */
-function newWorker({ queueName, concurrency, leaseDuration }, handler, workerId) {
+function newWorker(name, { queueName, concurrency, leaseDuration }, handler, workerId) {
   const worker = new SpooledWorker(client, {
     queueName,
     ...(workerId ? { workerId } : {}),
@@ -533,6 +500,14 @@ function newWorker({ queueName, concurrency, leaseDuration }, handler, workerId)
     leaseDuration,
   });
   worker.process(handler);
+  worker.on("error", ({ error }) => {
+    // Why a start failed is what the supervisor logs.
+    if (stats.workers[name] !== "running") return;
+    for (const line of workerErrorLog.report(name, `error: ${error?.message || error}`)) {
+      // eslint-disable-next-line no-console
+      console.error(`[worker:${name}] ${line}`);
+    }
+  });
   return worker;
 }
 
@@ -544,51 +519,27 @@ function newWorker({ queueName, concurrency, leaseDuration }, handler, workerId)
  * the FIRST attempt, so the web UI comes up without waiting for retries;
  * /health and POST /api/forge report 503 until frames and assemble run.
  */
-function runWorker(name, options, handler) {
+async function runWorker(name, options, handler) {
+  if (stopping) return;
   const supervisor = superviseWorker({
     name,
     create: ({ useServerId }) =>
       newWorker(
+        name,
         options,
         handler,
         useServerId ? undefined : `${WORKER_ID_PREFIX}-${name}`,
       ),
     onState: (state) => {
-      stats.workers[name] = state;
-    },
-    onStarted: (worker) => {
-      worker.on("error", ({ error }) => {
-        for (const line of workerErrorLog.report(
-          name,
-          `error: ${error?.message || error}`,
-        )) {
-          // eslint-disable-next-line no-console
-          console.error(`[worker:${name}] ${line}`);
-        }
-      });
+      // /health is public: the reason is in the log.
+      stats.workers[name] = state.startsWith("failed") ? "failed" : state;
     },
   });
   supervisors.push(supervisor);
-  return supervisor.ready;
+  await supervisor.ready;
 }
 
 async function startWorkers() {
-  // Graceful shutdown: the SDK's stop() drains running handlers (up to
-  // WORKER_SHUTDOWN_TIMEOUT_MS), so stop all workers in parallel. Installed
-  // before the first start so a SIGTERM during boot still deregisters.
-  let stopping = false;
-  const stop = async () => {
-    if (stopping) return;
-    stopping = true;
-    try {
-      await Promise.allSettled(supervisors.map((w) => w.stop()));
-    } finally {
-      process.exit(0);
-    }
-  };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
-
   // Frames worker
   const framesHandler = async (ctx) => {
     const p = ctx.payload || {};
@@ -604,9 +555,11 @@ async function startWorkers() {
     const failChance = clampNum(Number(p.failChance || 0), 0, 0.9);
     const failSeed = `${ctx.jobId}|${seed}|${frameIndex}|attempt:${ctx.retryCount}`;
 
-    // Simulate some variable work time (and make it deterministic)
+    // Simulate some variable work time (and make it deterministic). ctx.signal
+    // ends it when the job is not this worker's any more: its lease was lost, it
+    // took too long, or the server has to stop.
     const latency = 150 + Math.floor(seededFloat(`${failSeed}|lat`) * 850);
-    await sleep(latency);
+    await sleep(latency, undefined, { signal: ctx.signal });
 
     // Optional chaos mode: fail transiently to demonstrate retries
     if (failChance > 0 && ctx.retryCount < 2) {
@@ -695,7 +648,8 @@ async function startWorkers() {
     const palette = getPaletteByName(paletteName).colors;
     const spriteFrames = frames.map((f) => f.result.pixels);
 
-    await sleep(200 + Math.floor(seededFloat(`${ctx.jobId}|assemble`) * 350));
+    const latency = 200 + Math.floor(seededFloat(`${ctx.jobId}|assemble`) * 350);
+    await sleep(latency, undefined, { signal: ctx.signal });
 
     return {
       kind: "sprite",
@@ -751,7 +705,8 @@ async function startWorkers() {
       frames.push(frame.pixels);
     }
 
-    await sleep(250 + Math.floor(seededFloat(`${ctx.jobId}|public`) * 650));
+    const latency = 250 + Math.floor(seededFloat(`${ctx.jobId}|public`) * 650);
+    await sleep(latency, undefined, { signal: ctx.signal });
 
     return {
       kind: "publicSprite",
@@ -799,400 +754,56 @@ function clampNum(n, min, max) {
   return Math.max(min, Math.min(max, x));
 }
 
-// How long to wait before attempting to restart a dead realtime connection
-const REALTIME_RESTART_DELAY_MS = 30_000; // 30 seconds
+async function handleRealtimeEvent(event) {
+  const { type, data } = event;
 
-/** @type {SpooledRealtime | null} */
-let currentRealtime = null;
-/** @type {ReturnType<typeof setTimeout> | null} */
-let realtimeRestartTimer = null;
-
-/**
- * Start the realtime connection with automatic restart on persistent disconnection.
- * The SDK has built-in reconnect (10 attempts), but if that exhausts, we restart fresh.
- */
-async function startRealtime() {
-  // Clear any pending restart
-  if (realtimeRestartTimer) {
-    clearTimeout(realtimeRestartTimer);
-    realtimeRestartTimer = null;
-  }
-
-  try {
-    // Use WebSocket for real-time events (SSE only sends health checks)
-    const realtime = /** @type {SpooledRealtime} */ (
-      await client.realtime({ type: "websocket" })
-    );
-    currentRealtime = realtime;
-
-    realtime.onStateChange((state) => {
-      // eslint-disable-next-line no-console
-      console.log(`[realtime] state changed: ${state}`);
-      broadcastAll("server.realtime", { state, at: nowIso() });
-
-      // If connection is fully disconnected (SDK gave up reconnecting), schedule a fresh restart
-      if (state === "disconnected") {
-        scheduleRealtimeRestart();
-      } else if (realtimeRestartTimer) {
-        // Connected or reconnecting - cancel any pending restart
-        clearTimeout(realtimeRestartTimer);
-        realtimeRestartTimer = null;
-      }
-    });
-
-    const handleEvent = async (event) => {
-      // Route job events to a specific session if we have a mapping.
-      // Note: Backend uses snake_case (job_id, queue_name) and PascalCase event types (JobCompleted)
-      const data = /** @type {any} */ (event.data || {});
-      const jobId = data.job_id || data.jobId;
-      const queueName = data.queue_name || data.queueName;
-
-      // Normalize event type for comparison (backend sends PascalCase like "JobCompleted")
-      const eventType = event.type;
-      const normalizedType = eventType
-        .replace(/([a-z])([A-Z])/g, "$1.$2")
-        .toLowerCase();
-
-      // Log all received events for debugging (uncomment in production if events aren't showing)
-      // eslint-disable-next-line no-console
-      console.log(
-        `[realtime] ${eventType} job=${jobId?.slice?.(0, 8) || "n/a"} queue=${queueName || "n/a"} tracked=${jobIdToSession.has(jobId)}`,
-      );
-
-      // Many realtime events only include identifiers; the authoritative status/retry/result live on the Job record.
-      // Fetch on completion/failure to make the UI accurate and to avoid missing fields.
-      // Only fetch full job details for SpriteForge-tracked jobs or the public demo queue.
-      // Otherwise we'd create unnecessary load and potentially leak data from unrelated jobs in the org.
-      const isTracked = typeof jobId === "string" && jobIdToSession.has(jobId);
-      const isPublic = queueName === QUEUE_PUBLIC;
-
-      /** @type {any | undefined} */
-      let fetchedJob = undefined;
-      const shouldFetchJob =
-        (isTracked || isPublic) &&
-        typeof jobId === "string" &&
-        (eventType === "JobCompleted" ||
-          normalizedType === "job.completed" ||
-          eventType === "JobFailed" ||
-          normalizedType === "job.failed");
-
-      if (shouldFetchJob) {
-        try {
-          fetchedJob = await client.jobs.get(jobId);
-        } catch (err) {
-          // eslint-disable-next-line no-console
-          console.warn(`Could not fetch job ${jobId}:`, err?.message || err);
-        }
-      }
-
-      const result = fetchedJob?.result ?? data.result;
-      const status = fetchedJob?.status ?? data.status;
-      const retryCount =
-        fetchedJob?.retryCount ??
-        fetchedJob?.retry_count ??
-        data.retry_count ??
-        data.retryCount ??
-        undefined;
-
-      if (
-        (eventType === "JobCompleted" || normalizedType === "job.completed") &&
-        queueName === QUEUE_PUBLIC
-      ) {
-        // Broadcast the latest public sprite to all
-        lastPublicSprite = {
-          ...event,
-          data: {
-            ...data,
-            ...(result !== undefined ? { result } : {}),
-            ...(status !== undefined ? { status } : {}),
-            ...(retryCount !== undefined ? { retry_count: retryCount } : {}),
-          },
-          at: nowIso(),
-        };
-        broadcastAll("public.sprite", lastPublicSprite);
-        return;
-      }
-
-      if (typeof jobId === "string" && jobIdToSession.has(jobId)) {
-        const sessionId = jobIdToSession.get(jobId)?.sessionId;
-        // Transform event to use camelCase for the frontend
-        const transformedEvent = {
-          type: normalizedType,
-          data: {
-            jobId,
-            queueName,
-            ...data,
-            // Ensure fetched values win (spread order matters!)
-            ...(status !== undefined ? { status } : {}),
-            ...(retryCount !== undefined ? { retryCount } : {}),
-            ...(result !== undefined ? { result } : {}),
-          },
-        };
-        // eslint-disable-next-line no-console
-        console.log(
-          `[broadcast] → session ${sessionId?.slice(0, 8)} event=${normalizedType} job=${jobId?.slice(0, 8)}`,
-        );
-        broadcastSession(sessionId, "spooled", {
-          ...transformedEvent,
-          meta: {
-            sessionId,
-            key: jobIdToKey.get(jobId) || null,
-          },
-        });
-        return;
-      }
-
-      // For job events where we have a jobId but it's not tracked yet (e.g., created in another context)
-      // Still broadcast if it matches our demo queues
-      if (
-        typeof jobId === "string" &&
-        (queueName === QUEUE_FRAMES ||
-          queueName === QUEUE_ASSEMBLE ||
-          queueName === QUEUE_PUBLIC)
-      ) {
-        // eslint-disable-next-line no-console
-        console.log(
-          `[realtime] Untracked job event for demo queue: ${eventType} job=${jobId.slice(0, 8)}`,
-        );
-      }
-
-      // Global events: queue pause/resume, schedule triggers, etc.
-      if (
-        normalizedType.startsWith("queue.") ||
-        normalizedType.startsWith("worker.") ||
-        normalizedType.startsWith("schedule.") ||
-        normalizedType === "heartbeat" ||
-        eventType === "Ping"
-      ) {
-        broadcastAll("spooled", event);
-      }
-    };
-
-    // IMPORTANT: don't make the event callback `async` directly. Many event emitters won't await it,
-    // and thrown errors become unhandled promise rejections that can crash the process.
-    realtime.onEvent((event) => {
-      void handleEvent(event).catch((err) => {
-        // eslint-disable-next-line no-console
-        console.warn("Realtime event handler error:", err?.message || err);
-      });
-    });
-
-    await realtime.connect();
-
-    // Note: The backend automatically subscribes to all org events on connect.
-    // No need to call realtime.subscribe() - it would timeout because the backend
-    // doesn't respond to subscribe commands in the SDK's expected format.
-
-    // eslint-disable-next-line no-console
-    console.log(
-      `✅ Spooled realtime connected (WebSocket) to ${SPOOLED_WS_URL}/api/v1/ws`,
-    );
-
-    return realtime;
-  } catch (error) {
-    // eslint-disable-next-line no-console
-    console.warn(
-      "Spooled realtime connection failed (continuing without live updates):",
-      error?.message || error,
-    );
-    // Schedule a restart attempt
-    scheduleRealtimeRestart();
-    return null;
-  }
-}
-
-/**
- * Schedule a restart of the realtime connection after a delay.
- * This handles cases where the SDK exhausts its reconnect attempts.
- */
-function scheduleRealtimeRestart() {
-  if (realtimeRestartTimer) {
-    return; // Already scheduled
-  }
-
-  // eslint-disable-next-line no-console
-  console.log(
-    `[realtime] Will attempt fresh restart in ${REALTIME_RESTART_DELAY_MS / 1000}s...`,
-  );
-
-  realtimeRestartTimer = setTimeout(async () => {
-    realtimeRestartTimer = null;
-
-    // Disconnect old instance if any
-    if (currentRealtime) {
-      try {
-        currentRealtime.disconnect();
-      } catch {
-        // ignore
-      }
-      currentRealtime = null;
-    }
-
-    // eslint-disable-next-line no-console
-    console.log("[realtime] Attempting fresh restart...");
-    await startRealtime();
-  }, REALTIME_RESTART_DELAY_MS);
-}
-
-function isPublicScheduleCurrent(schedule) {
-  return (
-    schedule.cronExpression === PUBLIC_SCHEDULE_CRON &&
-    schedule.timezone === PUBLIC_SCHEDULE_TIMEZONE &&
-    Number(schedule.maxRetries) === 3 &&
-    Number(schedule.timeoutSeconds) === 60 &&
-    JSON.stringify(schedule.payloadTemplate || {}) ===
-      JSON.stringify(PUBLIC_SCHEDULE_PAYLOAD_TEMPLATE)
-  );
-}
-
-async function ensurePublicSchedule() {
-  if (!ENABLE_PUBLIC_SCHEDULE) {
-    // eslint-disable-next-line no-console
-    console.log("Public schedule disabled (ENABLE_PUBLIC_SCHEDULE=false)");
+  // The scheduled sprite is for everybody.
+  if (type === "job.completed" && data.queueName === QUEUE_PUBLIC) {
+    const result = data.result ?? (await client.jobs.get(data.jobId)).result;
+    lastPublicSprite = { type, data: { ...data, result }, at: nowIso() };
+    broadcastAll("public.sprite", lastPublicSprite);
     return;
   }
 
-  const maxAttempts = 3;
-  const retryDelayMs = 2000;
+  // All other events go to the browser that started the job, if any. An
+  // event tells what changed; the book adds what is known about the job.
+  const job = await forgeBook.apply(event);
+  if (!job) return;
+  broadcastSession(job.sessionId, "spooled", {
+    type,
+    data: {
+      ...data,
+      status: job.status,
+      retryCount: job.retryCount,
+      ...(job.result ? { result: job.result } : {}),
+    },
+    meta: { key: job.key },
+  });
+}
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      // Try to list existing schedules
-      let schedules = [];
-      try {
-        schedules = await client.schedules.list();
-      } catch (listError) {
-        // If we can't list (e.g., permission error), try to create anyway
-        // eslint-disable-next-line no-console
-        console.warn(
-          `Could not list schedules (attempt ${attempt}):`,
-          listError?.message || listError,
-        );
-      }
-
-      const existing = schedules.find((s) => s.name === PUBLIC_SCHEDULE_NAME);
-
-      if (existing) {
-        // eslint-disable-next-line no-console
-        console.log(
-          `✓ Public schedule exists: ${existing.id} (cron: ${existing.cronExpression})`,
-        );
-
-        if (existing.queueName !== QUEUE_PUBLIC) {
-          // eslint-disable-next-line no-console
-          console.log(
-            `  → Queue changed (${existing.queueName} → ${QUEUE_PUBLIC}); recreating schedule`,
-          );
-          await client.schedules.delete(existing.id);
-        } else if (!isPublicScheduleCurrent(existing)) {
-          const updated = await client.schedules.update(existing.id, {
-            description:
-              "SpriteForge demo: generate a new public sprite periodically",
-            cronExpression: PUBLIC_SCHEDULE_CRON,
-            timezone: PUBLIC_SCHEDULE_TIMEZONE,
-            payloadTemplate: PUBLIC_SCHEDULE_PAYLOAD_TEMPLATE,
-            maxRetries: 3,
-            timeoutSeconds: 60,
-            isActive: true,
-          });
-          // eslint-disable-next-line no-console
-          console.log(`  → Updated public schedule: ${updated.id}`);
-          return;
-        } else {
-          // Resume if paused
-          if (!existing.isActive) {
-            try {
-              await client.schedules.resume(existing.id);
-              // eslint-disable-next-line no-console
-              console.log(`  → Resumed paused schedule: ${existing.id}`);
-            } catch (resumeError) {
-              // eslint-disable-next-line no-console
-              console.warn(
-                "  → Failed to resume schedule:",
-                resumeError?.message || resumeError,
-              );
-            }
-          }
-          return; // Success!
-        }
-      }
-
-      // Schedule doesn't exist, create it
-      // eslint-disable-next-line no-console
-      console.log(
-        `Creating public schedule "${PUBLIC_SCHEDULE_NAME}" (attempt ${attempt})...`,
-      );
-
-      const created = await client.schedules.create({
-        name: PUBLIC_SCHEDULE_NAME,
-        description:
-          "SpriteForge demo: generate a new public sprite periodically",
-        cronExpression: PUBLIC_SCHEDULE_CRON,
-        timezone: PUBLIC_SCHEDULE_TIMEZONE,
-        queueName: QUEUE_PUBLIC,
-        payloadTemplate: PUBLIC_SCHEDULE_PAYLOAD_TEMPLATE,
-        maxRetries: 3,
-        timeoutSeconds: 60,
-      });
-
-      // eslint-disable-next-line no-console
-      console.log(
-        `✓ Created public schedule: ${created.id} (next run: ${created.nextRunAt || "unknown"})`,
-      );
-      return; // Success!
-    } catch (error) {
-      if (error?.isQuota) {
-        // A plan quota is not transient: retrying cannot help.
-        // eslint-disable-next-line no-console
-        console.warn(
-          "⚠ Public schedule not created (plan limit):",
-          error?.message || error,
-        );
-        return;
-      }
-      const errorCode = error?.code || error?.statusCode || "unknown";
-      const errorMsg = error?.message || String(error);
-
-      // Handle "already exists" gracefully (race condition or previous API key had same schedule)
-      if (
-        errorCode === "CONFLICT" ||
-        errorMsg.includes("already exists") ||
-        errorMsg.includes("duplicate")
-      ) {
-        // eslint-disable-next-line no-console
-        console.log(
-          `✓ Public schedule already exists (created by another instance or previous run)`,
-        );
-        return;
-      }
-
-      // eslint-disable-next-line no-console
-      console.warn(
-        `Schedule setup attempt ${attempt}/${maxAttempts} failed:`,
-        errorMsg,
-      );
-
-      if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
-      }
-    }
+/** Set the schedule up; after an outage or a limit, try again until it is. */
+async function keepSchedule(delayMs = 5_000) {
+  try {
+    const done = await syncSchedule(client, PUBLIC_SCHEDULE, {
+      enabled: ENABLE_PUBLIC_SCHEDULE,
+    });
+    // eslint-disable-next-line no-console
+    console.log(`[schedule] "${PUBLIC_SCHEDULE.name}": ${done}`);
+  } catch (err) {
+    // A 4xx (plan limit, bad cron expression) does not clear within seconds.
+    const wait = err?.statusCode >= 400 && err.statusCode < 500 ? 10 * 60_000 : delayMs;
+    // eslint-disable-next-line no-console
+    console.warn(
+      `[schedule] could not set up "${PUBLIC_SCHEDULE.name}": ${err?.message || err} -- trying again in ${wait / 1000}s`,
+    );
+    setTimeout(() => keepSchedule(Math.min(delayMs * 2, 60_000)), wait);
   }
-
-  // All attempts failed, continue without schedule
-  // eslint-disable-next-line no-console
-  console.warn(
-    "⚠ Public schedule setup failed after all attempts (continuing without it)",
-  );
 }
 
 // ---- HTTP routes ----
 
-function handleSse(req, res) {
-  const url = new URL(
-    req.url ?? "/",
-    `http://${req.headers.host || "localhost"}`,
-  );
-  const slot = sseLimiter.acquire(getClientIp(req));
+function handleSse(req, res, url) {
+  const slot = sseLimiter.acquire(visitorOf(req));
   if (!slot.ok) {
     res.writeHead(slot.status, {
       "Content-Type": "application/json; charset=utf-8",
@@ -1256,12 +867,52 @@ function handleSse(req, res) {
   });
 }
 
+/** The sprite a visitor asks for. It is copied into every job, so nothing else gets in. */
+function forgeParams(body) {
+  for (const name of [
+    "seed",
+    "paletteName",
+    "animation",
+    "frameCount",
+    "width",
+    "height",
+    "failChance",
+  ]) {
+    if (!["undefined", "string", "number"].includes(typeof (body[name] ?? undefined))) {
+      return { problem: `${name} must be a text or a number` };
+    }
+  }
+  const paletteName = body.paletteName || "neon";
+  if (!PALETTES.some((p) => p.name === paletteName)) {
+    return {
+      problem: `paletteName must be one of ${PALETTES.map((p) => p.name).join(", ")}`,
+    };
+  }
+  const animation = body.animation || "walk";
+  if (!ANIMATIONS.includes(animation)) {
+    return { problem: `animation must be one of ${ANIMATIONS.join(", ")}` };
+  }
+  const seed = String(body.seed || "")
+    // eslint-disable-next-line no-control-regex -- the API stores no NUL
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .slice(0, 64)
+    .toWellFormed();
+  return {
+    params: {
+      seed: seed || crypto.randomUUID().slice(0, 8),
+      paletteName,
+      animation,
+      frameCount: clampInt(Number(body.frameCount || 8), 2, MAX_FRAMES),
+      width: clampInt(Number(body.width || 24), 16, 32),
+      height: clampInt(Number(body.height || 24), 16, 32),
+      // The slider of the page ends at 50 %.
+      failChance: clampNum(Number(body.failChance || 0), 0, 0.5),
+    },
+  };
+}
+
 async function handleForge(req, res) {
-  const ip = getClientIp(req);
-
-  // Roughly: 1 request/sec sustained, burst 6
-  rateLimitOrThrow(ip, { capacity: 6, refillPerSec: 1 });
-
+  const visitor = visitorOf(req);
   const body = await readJson(req);
   const sessionProblem = sessionIdProblem(body.sessionId);
   if (sessionProblem) {
@@ -1269,6 +920,16 @@ async function handleForge(req, res) {
     return;
   }
   const sessionId = body.sessionId;
+
+  if (stopping) {
+    sendJson(
+      res,
+      503,
+      { error: "restarting", message: "The demo server is restarting. Try again in a few seconds." },
+      { "Retry-After": "10", "Cache-Control": "no-store" },
+    );
+    return;
+  }
 
   // No point creating a workflow nobody will run: while the frames or the
   // assemble worker is not registered (API outage, plan limit) the jobs would
@@ -1293,14 +954,25 @@ async function handleForge(req, res) {
     return;
   }
 
-  const seed =
-    String(body.seed || "").slice(0, 64) || crypto.randomUUID().slice(0, 8);
-  const paletteName = String(body.paletteName || "neon");
-  const animation = String(body.animation || "walk");
-  const frameCount = clampInt(Number(body.frameCount || 8), 2, MAX_FRAMES);
-  const width = clampInt(Number(body.width || 24), 16, 32);
-  const height = clampInt(Number(body.height || 24), 16, 32);
-  const failChance = clampNum(Number(body.failChance || 0), 0, 0.9);
+  const { problem, params } = forgeParams(body);
+  if (problem) {
+    sendJson(res, 400, { error: "invalid_request", message: problem });
+    return;
+  }
+  const { seed, paletteName, animation, frameCount, width, height, failChance } =
+    params;
+
+  const place = forgeLimiter.admit(visitor, frameCount + 1);
+  if (!place.ok) {
+    sendJson(
+      res,
+      place.status,
+      { error: place.code, message: place.message },
+      { "Retry-After": String(place.retryAfter), "Cache-Control": "no-store" },
+    );
+    return;
+  }
+  const { priority } = place;
 
   // Calculate expiration time for jobs (demo jobs should auto-cleanup)
   const expiresAt = new Date(
@@ -1324,6 +996,7 @@ async function handleForge(req, res) {
         height,
         failChance,
       },
+      priority,
       maxRetries: 5,
       timeoutSeconds: 30,
       expiresAt,
@@ -1344,12 +1017,13 @@ async function handleForge(req, res) {
       width,
       height,
     },
+    priority,
     maxRetries: 5,
     timeoutSeconds: 60,
     expiresAt,
   });
 
-  const workflowName = `spriteforge-${sessionId}-${seed}`
+  const workflowName = `${WORKFLOW_NAME_PREFIX}${sessionId}-${seed}`
     .replace(/[^a-zA-Z0-9._-]/g, "-")
     .slice(0, 120);
 
@@ -1364,57 +1038,11 @@ async function handleForge(req, res) {
         seed,
       },
     });
-  } catch (workflowError) {
-    // Log detailed error info for debugging
-    const errorInfo =
-      typeof workflowError?.toJSON === "function"
-        ? workflowError.toJSON()
-        : {
-            message: workflowError?.message,
-            code: workflowError?.code,
-            statusCode: workflowError?.statusCode,
-          };
-
-    // eslint-disable-next-line no-console
-    console.error("Workflow creation failed:", errorInfo);
-
-    // Log circuit breaker state when errors occur
-    try {
-      const cbStats = client.getCircuitBreakerStats();
-      // eslint-disable-next-line no-console
-      console.error(
-        "  Circuit breaker state:",
-        cbStats.state,
-        "failures:",
-        cbStats.failureCount,
-      );
-      stats.circuitBreakerState = cbStats.state;
-    } catch {
-      // ignore
-    }
-
-    // If this is an auth error, update health status
-    if (workflowError?.statusCode === 401) {
-      stats.healthCheckFailures++;
-      stats.lastHealthCheckStatus = `auth_failed: ${workflowError?.message}`;
-    }
-
-    throw workflowError;
+  } catch (err) {
+    place.release({ unused: true });
+    throw err;
   }
-
-  const createdAt = Date.now();
-  workflowIdToSession.set(created.workflowId, { sessionId, createdAt });
-
-  // Track mapping for event routing
-  for (const j of created.jobIds) {
-    jobIdToSession.set(j.jobId, { sessionId, createdAt });
-    jobIdToKey.set(j.jobId, j.key);
-  }
-
-  // eslint-disable-next-line no-console
-  console.log(
-    `[forge] Tracking ${created.jobIds.length} jobs for session ${sessionId.slice(0, 8)}: ${created.jobIds.map((j) => j.jobId.slice(0, 8)).join(", ")}`,
-  );
+  forgeBook.add(created, { sessionId, release: place.release });
 
   // Update stats
   stats.totalWorkflows++;
@@ -1427,9 +1055,16 @@ async function handleForge(req, res) {
 }
 
 async function handleJobsBatch(req, res) {
-  const ip = getClientIp(req);
-  // Poller calls this ~1/sec per user; allow sustained usage but block abuse.
-  rateLimitOrThrow(`${ip}|jobs_batch`, { capacity: 20, refillPerSec: 8 });
+  const visitor = visitorOf(req);
+  if (!statusLimiter.take(visitor)) {
+    sendJson(
+      res,
+      429,
+      { error: "rate_limited", message: "Too many status requests" },
+      { "Retry-After": "1", "Cache-Control": "no-store" },
+    );
+    return;
+  }
 
   const body = await readJson(req);
   const sessionProblem = sessionIdProblem(body.sessionId);
@@ -1437,57 +1072,82 @@ async function handleJobsBatch(req, res) {
     sendNoCacheJson(res, 400, { error: sessionProblem });
     return;
   }
-  const sessionId = body.sessionId;
-  const jobIds = Array.isArray(body.jobIds) ? body.jobIds : [];
-  const includeResult = Boolean(body.includeResult);
-  if (jobIds.length === 0) {
-    sendNoCacheJson(res, 200, { jobs: [] });
-    return;
-  }
-
-  // Hard cap to prevent abuse on the public demo.
-  // Also: only allow fetching jobIds that belong to this session (prevents probing arbitrary job IDs).
-  const capped = jobIds
-    .slice(0, 50)
-    .filter((id) => typeof id === "string" && id.length > 0)
-    .filter((jobId) => jobIdToSession.get(jobId)?.sessionId === sessionId);
-  const jobsOut = await mapLimit(capped, 8, async (jobId) => {
-    try {
-      const job = await client.jobs.get(jobId);
-      return {
-        jobId,
-        status: job.status,
-        retryCount: job.retryCount ?? job.retry_count ?? 0,
-        scheduledAt: job.scheduledAt ?? job.scheduled_at ?? null,
-        result: includeResult ? (job.result ?? null) : null,
-      };
-    } catch (err) {
-      return {
-        jobId,
-        error: err?.message || String(err),
-      };
-    }
+  // Only jobs of this session: nobody can look at the jobs of somebody else.
+  const ids = Array.isArray(body.jobIds) ? body.jobIds.slice(0, 50) : [];
+  sendNoCacheJson(res, 200, {
+    jobs: forgeBook.view(body.sessionId, ids, {
+      includeResult: Boolean(body.includeResult),
+    }),
   });
+}
 
-  sendNoCacheJson(res, 200, { jobs: jobsOut });
+const REQUEST_PROBLEMS = {
+  payload_too_large: "The request is too large",
+  invalid_json: "The request body must be a JSON object",
+  bad_path: "Bad request",
+};
+
+/** What a visitor is told about an error. The details are for the log only. */
+function problemOf(error) {
+  const own = REQUEST_PROBLEMS[error?.message];
+  if (own) {
+    return { status: error.statusCode, error: error.message, message: own };
+  }
+  if (error?.isQuota) {
+    return {
+      status: 429,
+      error: "plan_limit",
+      message: "The demo has reached a limit of its Spooled plan. Try again in a few minutes.",
+      retryAfter: 60,
+    };
+  }
+  if (error?.statusCode === 429) {
+    return {
+      status: 503,
+      error: "busy",
+      message: "The demo is busy. Try again in a few seconds.",
+      retryAfter: 5,
+    };
+  }
+  if (error instanceof SpooledError) {
+    return {
+      status: 503,
+      error: "api_unavailable",
+      message: "The demo cannot reach Spooled right now. It keeps trying: forge again in a minute.",
+      retryAfter: 30,
+    };
+  }
+  return {
+    status: 500,
+    error: "internal_error",
+    message: "Something went wrong on the demo server",
+  };
 }
 
 const server = http.createServer(async (req, res) => {
   try {
     const method = req.method || "GET";
-    const url = new URL(
-      req.url ?? "/",
-      `http://${req.headers.host || "localhost"}`,
-    );
     applySecurityHeaders(res);
+    const url = URL.parse(req.url ?? "/", "http://localhost");
+    if (!url) {
+      sendText(res, 400, "Bad request");
+      return;
+    }
     // HEAD is GET without a body (monitors, link checkers and load balancers
     // probe with it); Node drops the body of a HEAD response by itself.
     const isRead = method === "GET" || method === "HEAD";
 
+    // For the probes of an orchestrator: this process answers. An outage of the
+    // API is no reason to restart it or to take the page away from visitors.
+    if (isRead && url.pathname === "/livez") {
+      sendText(res, 200, "ok");
+      return;
+    }
+
     if (isRead && url.pathname === "/health") {
       // Healthy = the API answers AND the workers a Forge needs (frames,
-      // assemble) are registered; otherwise 503 so orchestrators and
-      // monitors see the app cannot do its job (the UI itself still serves).
+      // assemble) are registered; otherwise 503 so that monitors see the app
+      // cannot do its job (the UI itself still serves).
       const workersDown = missingWorkers(stats.workers);
       const isHealthy =
         stats.healthCheckFailures < MAX_HEALTH_CHECK_FAILURES &&
@@ -1506,41 +1166,45 @@ const server = http.createServer(async (req, res) => {
           status: stats.lastHealthCheckStatus,
           lastCheckAt: stats.lastHealthCheckAt,
           consecutiveFailures: stats.healthCheckFailures,
-          circuitBreakerState: stats.circuitBreakerState,
+          circuitBreakerState: client.getCircuitBreakerStats().state,
         },
         workers: stats.workers,
         missingWorkers: workersDown,
         sse: sseLimiter.stats(),
         stats: {
           activeSessions: sseClientsBySession.size,
-          trackedJobs: jobIdToSession.size,
-          trackedWorkflows: workflowIdToSession.size,
+          activeForges: forgeLimiter.stats().active,
+          maxActiveForges: forgeLimiter.stats().maxActive,
+          trackedJobs: forgeBook.stats().jobs,
+          trackedWorkflows: forgeBook.stats().workflows,
           totalWorkflows: stats.totalWorkflows,
           totalJobs: stats.totalJobs,
           cleanedMappings: stats.cleanedMappings,
+          cancelledLeftovers: stats.cancelledLeftovers,
         },
       });
       return;
     }
 
-    if (isRead && url.pathname === "/api/events") {
-      handleSse(req, res);
-      return;
-    }
-
-    if (method === "POST" && url.pathname === "/api/forge") {
-      await handleForge(req, res);
-      return;
-    }
-
-    if (method === "POST" && url.pathname === "/api/jobs/batch") {
-      await handleJobsBatch(req, res);
+    const api = [
+      [isRead, "/api/events", handleSse],
+      [method === "POST", "/api/forge", handleForge],
+      [method === "POST", "/api/jobs/batch", handleJobsBatch],
+    ].find(([fits, path]) => fits && path === url.pathname);
+    if (api) {
+      const problem = apiProblem(method, req.headers);
+      if (problem) {
+        const { status, ...body } = problem;
+        sendJson(res, status, body);
+        return;
+      }
+      await api[2](req, res, url);
       return;
     }
 
     // Static UI
     if (isRead) {
-      serveStatic(req, res);
+      serveStatic(req, res, url);
       return;
     }
 
@@ -1559,25 +1223,49 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const status = Number(error?.statusCode) || 500;
-    const code =
-      error?.message === "rate_limited"
-        ? "rate_limited"
-        : error?.message === "payload_too_large"
-          ? "payload_too_large"
-          : error?.message === "invalid_json"
-            ? "invalid_json"
-            : typeof error?.code === "string"
-              ? error.code
-              : "internal_error";
-
-    // Include the message to make debugging the demo much easier
-    sendJson(res, status, {
-      error: code,
-      message: error?.message || String(error),
-    });
+    const { status, retryAfter, ...body } = problemOf(error);
+    if (status >= 500) {
+      // eslint-disable-next-line no-console
+      console.error(`[http] ${req.method} ${body.error}:`, error?.message || error);
+    }
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    sendJson(res, status, body, retryAfter ? { "Retry-After": String(retryAfter) } : {});
   }
 });
+
+// ---- shutdown ----
+
+/** @type {{ stop: () => void } | null} */
+let realtime = null;
+
+/**
+ * Finish what is running, then leave: the workers stop claiming, let their jobs
+ * end (up to WORKER_SHUTDOWN_TIMEOUT_MS) and sign off, while the pages that
+ * wait for a sprite are still answered. Then the connections are closed.
+ */
+async function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  // eslint-disable-next-line no-console
+  console.log(`[shutdown] ${signal}: finishing the running jobs`);
+  // An API that does not answer must not hold this up until SIGKILL.
+  setTimeout(() => process.exit(1), WORKER_SHUTDOWN_TIMEOUT_MS + 5_000).unref();
+
+  await Promise.allSettled(supervisors.map((s) => s.stop()));
+  realtime?.stop();
+  forgeBook.stop();
+  client.close();
+  server.close();
+  server.closeAllConnections();
+  // eslint-disable-next-line no-console
+  console.log("[shutdown] done");
+  process.exit(0);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
 
 // ---- bootstrap ----
 
@@ -1614,15 +1302,17 @@ const server = http.createServer(async (req, res) => {
     );
   });
 
-  // Start periodic cleanup of session mappings to prevent memory leaks
-  startSessionCleanup();
+  cleanUp();
+  setInterval(cleanUp, CLEANUP_INTERVAL_MS);
 
-  // Start periodic health check to detect API connectivity issues
-  startHealthCheck();
-
+  void keepCheckingApi();
+  void keepSchedule();
+  realtime = keepRealtime({
+    client,
+    onEvent: handleRealtimeEvent,
+    onState: (state) => broadcastAll("server.realtime", { state, at: nowIso() }),
+  });
   await startWorkers();
-  await startRealtime();
-  await ensurePublicSchedule();
 })().catch((err) => {
   // eslint-disable-next-line no-console
   console.error("Fatal error during startup:", err);

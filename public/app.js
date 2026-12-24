@@ -78,7 +78,6 @@ const els = {
 let sessionId = crypto.randomUUID();
 let palettes = [];
 let sprite = null;
-let lastWorkflowId = null;
 let animFrame = 0;
 const ANIM_FPS = 8;
 let publicSpriteMsg = null;
@@ -91,9 +90,12 @@ const jobs = new Map();
 /** @type {Map<number, string[]>} */
 const framePixels = new Map();
 
-// Stats
-let reconcileJobIds = [];
-let reconcileTimer = null;
+// The forge that runs, if any: { stopped, since, unknown }. There is only one.
+let forge = null;
+const POLL_MS = 1000;
+// The server gives up on a sprite after 5 minutes; this is for a page that can
+// not reach the server any more.
+const GIVE_UP_MS = 6 * 60 * 1000;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Logging & UI Updates
@@ -169,13 +171,6 @@ function setStep(step) {
   });
 }
 
-function normalizeEventType(type) {
-  if (!type) return '';
-  const t = String(type);
-  if (t.includes('.')) return t.toLowerCase();
-  return t.replace(/([a-z])([A-Z])/g, '$1.$2').toLowerCase();
-}
-
 function normalizeStatus(status) {
   const s = String(status || '').toLowerCase();
   if (!s) return null;
@@ -183,135 +178,148 @@ function normalizeStatus(status) {
   if (s === 'pending' || s === 'queued' || s === 'created') return 'pending';
   if (s === 'completed' || s === 'succeeded' || s === 'success') return 'completed';
   if (s === 'failed' || s === 'error' || s === 'deadletter' || s === 'deadlettered' || s === 'dead_letter') return 'failed';
+  // Failed, and waiting for its next attempt
+  if (s === 'scheduled') return 'retrying';
   return s;
 }
 
-async function reconcileOnce({ includeResult }) {
-  if (!reconcileJobIds || reconcileJobIds.length === 0) return;
-  try {
-    const res = await fetch('/api/jobs/batch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, jobIds: reconcileJobIds, includeResult }),
-    });
-    if (!res.ok) return;
-    const body = await res.json();
-    const list = Array.isArray(body.jobs) ? body.jobs : [];
+/** Everything that has to be true once the sprite is there, however it came. */
+function finishWithSprite(result) {
+  if (sprite) return;
+  sprite = {
+    seed: result.seed,
+    animation: result.animation,
+    frameCount: result.frameCount,
+    width: result.width,
+    height: result.height,
+    palette: result.palette,
+    frames: result.frames,
+  };
+  // The sprite needs every job, so all of them are done.
+  for (const [, j] of jobs) j.status = 'completed';
+  updateStats();
+  renderJobs();
 
-    for (const item of list) {
-      if (!item || !item.jobId) continue;
-      if (!jobs.has(item.jobId)) continue;
-      const job = jobs.get(item.jobId);
+  els.previewMeta.textContent = `Done! ${sprite.frameCount} frames • ${sprite.palette.length} colors`;
+  els.previewStatus.textContent = '✅ Complete!';
+  updateProgress(sprite.frameCount, sprite.frameCount, 'complete');
+  setStep(5);
+  if (els.steps[4]) els.steps[4].classList.add('completed');
+  enableDownloadIfReady();
 
-      const st = normalizeStatus(item.status);
-      if (st) job.status = st;
-      if (typeof item.retryCount === 'number') job.retryCount = item.retryCount;
+  // Paint immediately on arrival instead of waiting for the next rAF tick,
+  // so the new sprite (new palette, new motion) is on screen at once even if
+  // rAF is currently throttled.
+  paintPreview();
+  logLine(`🎉 <span class="event-completed"><strong>SPRITE COMPLETE!</strong></span> ${sprite.frameCount} frames assembled`, 'completed');
+  endForge();
+}
 
-      // If we missed realtime results, recover them via polling
-      if (includeResult && item.result && typeof item.result === 'object') {
-        if (item.result.kind === 'frame') {
-          framePixels.set(item.result.frameIndex, item.result.pixels);
-          // Capture palette from first frame result
-          if (!currentPaletteColors && item.result.palette) {
-            currentPaletteColors = item.result.palette;
-          }
-        }
-        if (item.result.kind === 'sprite') {
-          // Prevent duplicate sprite setting from reconcile (should only happen once)
-          if (sprite && sprite.frames?.length) {
-            console.log('[sprite] Ignoring reconcile sprite (already have sprite):', {
-              existingSeed: sprite.seed,
-              incomingSeed: item.result.seed,
-            });
-            continue;
-          }
-          console.log('[sprite] Setting sprite from reconcile:', {
-            jobId: item.jobId,
-            seed: item.result.seed,
-            paletteName: item.result.paletteName,
-            palettePreview: item.result.palette?.slice(0, 3),
-            frameCount: item.result.frameCount,
-          });
-          sprite = {
-            seed: item.result.seed,
-            animation: item.result.animation,
-            frameCount: item.result.frameCount,
-            width: item.result.width,
-            height: item.result.height,
-            palette: item.result.palette,
-            frames: item.result.frames,
-          };
-        }
-      }
+/** The forge ends without a sprite. `message` tells the visitor why. */
+function finishWithout(status, message) {
+  els.previewStatus.textContent = status;
+  els.previewMeta.textContent = message;
+  hideProgress();
+  setStep(0);
+  logLine(`❌ ${esc(message)}`, 'failed');
+  endForge();
+}
+
+function endForge() {
+  if (forge) forge.stopped = true;
+  forge = null;
+  setForgeEnabled(true);
+}
+
+function setForgeEnabled(enabled) {
+  els.forge.disabled = !enabled;
+  if (els.forgeSticky) els.forgeSticky.disabled = !enabled;
+}
+
+/** Take over the jobs as the server knows them. */
+function applyJobs(list) {
+  for (const item of list) {
+    const job = jobs.get(item.jobId);
+    if (!job) continue;
+    if (job.status !== 'completed') job.status = normalizeStatus(item.status) || job.status;
+    if (typeof item.retryCount === 'number') job.retryCount = item.retryCount;
+    if (item.result?.kind === 'frame') {
+      framePixels.set(item.result.frameIndex, item.result.pixels);
+      currentPaletteColors ??= item.result.palette;
     }
+  }
+  const result = list.find((item) => item.result?.kind === 'sprite' && jobs.has(item.jobId))?.result;
+  if (result) finishWithSprite(result);
+  else showPipeline();
+}
 
-    // Stop polling only when we have the final sprite, or when a terminal failure
-    // makes recovery impossible. Jobs can all be completed before the assemble
-    // result reaches the browser, so completed-without-sprite must keep polling.
-    const vals = [...jobs.values()];
-    const anyFailed = vals.some((j) => j.status === 'failed');
-    const anyProcessing = vals.some((j) => j.status === 'processing');
-    const framesDone = [...vals].filter((j) => j.key.startsWith('frame-') && j.status === 'completed').length;
-    const framesTotal = [...vals].filter((j) => j.key.startsWith('frame-')).length;
-    const assemble = vals.find((j) => j.key === 'assemble');
-
-    // Keep pipeline chrome in sync when SSE is partial and only reconcile runs
-    if (!(sprite && sprite.frames?.length) && !anyFailed && vals.length > 0) {
-      if (assemble?.status === 'processing') {
-        setStep(5);
-        els.previewStatus.textContent = 'Assembling…';
-        updateProgress(framesTotal || framesDone, framesTotal || framesDone, 'assembling');
-      } else if (framesTotal > 0 && framesDone >= framesTotal) {
-        setStep(4);
-        els.previewStatus.textContent = `✓ ${framesDone}/${framesTotal} frames`;
-        updateProgress(framesDone, framesTotal, 'frames');
-      } else if (anyProcessing || framesDone > 0) {
-        setStep(3);
-        if (framesTotal > 0) {
-          els.previewStatus.textContent =
-            framesDone < framesTotal ? `${framesDone}/${framesTotal} frames` : 'Processing…';
-          updateProgress(framesDone, framesTotal, 'frames');
-        } else {
-          els.previewStatus.textContent = 'Processing…';
-        }
-      }
-    }
-
-    if (sprite && sprite.frames?.length) {
-      els.previewStatus.textContent = 'Complete!';
-      enableDownloadIfReady();
-      setStep(5);
-      // Mark step 5 (assemble) as completed
-      if (els.steps[4]) els.steps[4].classList.add('completed');
-      // ensure UI shows green everywhere
-      for (const [, j] of jobs) j.status = 'completed';
-      stopReconcile();
-    } else if (anyFailed) {
-      els.previewStatus.textContent = 'Failed';
-      els.previewMeta.textContent = 'One or more jobs reached a terminal failure.';
-      stopReconcile();
-    }
-
-    updateStats();
-    renderJobs();
-  } catch {
-    // ignore - poller is best-effort
+/** Bring stepper, badge and lists in line with the jobs, or end a forge that failed. */
+function showPipeline() {
+  updateStats();
+  renderJobs();
+  if (!forge || jobs.size === 0) return;
+  const all = [...jobs.values()];
+  if (all.some((j) => j.status === 'failed')) {
+    finishWithout('Failed', 'A job failed for good, also after its retries. Forge again.');
+    return;
+  }
+  if (all.some((j) => j.status === 'cancelled')) {
+    finishWithout('Cancelled', 'The demo was too busy to finish this sprite in time. Forge again.');
+    return;
+  }
+  const frames = all.filter((j) => j.key.startsWith('frame-'));
+  const done = frames.filter((j) => j.status === 'completed').length;
+  const assemble = all.find((j) => j.key === 'assemble');
+  if (assemble?.status === 'retrying') {
+    setStep(5);
+    els.previewStatus.textContent = 'Assemble retry scheduled…';
+  } else if (assemble?.status === 'processing') {
+    setStep(5);
+    els.previewStatus.textContent = 'Assembling…';
+    els.previewMeta.textContent = 'Combining all frames into the final sprite…';
+    updateProgress(frames.length, frames.length, 'assembling');
+  } else if (done === frames.length) {
+    setStep(4);
+    els.previewStatus.textContent = `✓ ${done}/${frames.length} frames`;
+    updateProgress(done, frames.length, 'frames');
+  } else if (done > 0 || frames.some((j) => j.status !== 'pending')) {
+    setStep(3);
+    els.previewStatus.textContent = `${done}/${frames.length} frames`;
+    updateProgress(done, frames.length, 'frames');
   }
 }
 
-function startReconcile(jobIds) {
-  stopReconcile();
-  reconcileJobIds = jobIds.slice();
-  // Keep including results until the final sprite is recovered; completion
-  // status alone is not enough to render/download the assembled sprite.
-  reconcileTimer = setInterval(() => {
-    reconcileOnce({ includeResult: true }).catch(() => {});
-  }, 1000);
-}
-
-function stopReconcile() {
-  if (reconcileTimer) clearInterval(reconcileTimer);
-  reconcileTimer = null;
+/**
+ * Asks the server for the state of the jobs until the forge ends. Live events
+ * are faster; this fills in what they missed, so the page is right without them.
+ */
+async function poll(current) {
+  while (!current.stopped) {
+    await new Promise((r) => setTimeout(r, POLL_MS));
+    if (current.stopped) return;
+    try {
+      const res = await fetch('/api/jobs/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, jobIds: [...jobs.keys()], includeResult: true }),
+      });
+      const body = res.ok ? await res.json() : null;
+      if (current.stopped) return;
+      if (body) {
+        const list = Array.isArray(body.jobs) ? body.jobs : [];
+        current.unknown = list.length === 0 ? current.unknown + 1 : 0;
+        if (list.length > 0) applyJobs(list);
+        if (current.unknown >= 2) {
+          finishWithout('Lost', 'The demo server has restarted and does not know this sprite any more. Forge again.');
+        }
+      }
+    } catch {
+      // Not reachable right now: the pill in the header says so. Ask again.
+    }
+    if (!current.stopped && Date.now() - current.since > GIVE_UP_MS) {
+      finishWithout('No answer', 'The demo server has not answered for some minutes. Forge again later.');
+    }
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -424,6 +432,12 @@ function startPreviewAnimation() {
 // Jobs UI
 // ═══════════════════════════════════════════════════════════════════════════
 
+/** A job that waits for its next attempt has the red of "Retry" in the legend. */
+function cssStatus(status) {
+  if (status === 'retrying' || status === 'cancelled') return 'failed';
+  return status || '';
+}
+
 function renderWorkflowDiagram() {
   // Clear existing frame nodes
   els.wfFrames.innerHTML = '<div class="wf-label">parallel frames</div>';
@@ -439,14 +453,14 @@ function renderWorkflowDiagram() {
   
   for (const [, job] of frameJobs) {
     const node = document.createElement('div');
-    node.className = `wf-node ${job.status}`;
+    node.className = `wf-node ${cssStatus(job.status)}`;
     node.textContent = job.key.replace('frame-', 'f');
     els.wfFrames.appendChild(node);
   }
   
   // Update assemble node
   const assembleJob = [...jobs.values()].find(j => j.key === 'assemble');
-  els.wfAssemble.className = `wf-node wf-assemble ${assembleJob?.status || ''}`;
+  els.wfAssemble.className = `wf-node wf-assemble ${cssStatus(assembleJob?.status)}`;
 }
 
 function renderJobs() {
@@ -477,13 +491,13 @@ function renderJobs() {
 
   for (const item of items) {
     const div = document.createElement('div');
-    div.className = `job ${item.status}`;
+    div.className = `job ${cssStatus(item.status)}`;
 
     const left = document.createElement('div');
     left.className = 'left';
 
     const dot = document.createElement('div');
-    dot.className = `dot ${item.status}`;
+    dot.className = `dot ${cssStatus(item.status)}`;
 
     const key = document.createElement('div');
     key.textContent = item.key;
@@ -581,17 +595,25 @@ function downloadSpriteSheetPng() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 async function forgeSprite() {
+  // One at a time: a double click or the shortcut must not start a second one.
+  if (forge) return;
+  const current = { stopped: false, since: Date.now(), unknown: 0 };
+  forge = current;
+  setForgeEnabled(false);
+
   // Reset state
   sprite = null;
   framePixels.clear();
-  lastWorkflowId = null;
   jobs.clear();
   currentPaletteColors = null;
+  updateStats();
   renderJobs();
   enableDownloadIfReady();
   els.previewOverlay.classList.remove('hidden');
   hideProgress();
-  
+  // On a phone the button is far below the stage, where everything happens.
+  els.preview.closest('.stage')?.scrollIntoView({ block: 'nearest' });
+
   setStep(1);
 
   // Keep Jobs tab visible while forging
@@ -627,38 +649,28 @@ async function forgeSprite() {
       }),
     });
 
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      els.previewMeta.textContent = `Error: ${body.error || res.status}`;
-      els.previewStatus.textContent = 'Error';
-      logLine(`❌ Forge failed: ${esc(body.message || body.error || res.status)}`, 'failed');
-      setStep(0);
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body?.workflowId) {
+      const away = ['api_unavailable', 'workers_unavailable', 'restarting'].includes(body?.error);
+      const busy = res.status === 429 || res.status === 503;
+      finishWithout(away ? 'Not available' : busy ? 'Busy' : 'Error', body?.message || `The demo server answered with an error (${res.status}).`);
       return;
     }
 
-    const body = await res.json();
-    lastWorkflowId = body.workflowId;
-    els.previewMeta.textContent = `Workflow: ${lastWorkflowId.slice(0, 8)}…`;
+    const id = body.workflowId.slice(0, 8);
+    els.previewMeta.textContent = `Workflow: ${id}…`;
     els.previewStatus.textContent = 'Queued';
-    
     setStep(2);
-    
-    logLine(`📋 Workflow created: <code>${lastWorkflowId.slice(0, 8)}…</code> with ${body.jobIds?.length || 0} jobs`, 'created');
+    logLine(`📋 Workflow created: <code>${esc(id)}…</code> with ${body.jobIds.length} jobs`, 'created');
 
-    for (const j of body.jobIds || []) {
+    for (const j of body.jobIds) {
       jobs.set(j.jobId, { key: j.key, status: 'pending', retryCount: 0 });
     }
-    
     updateStats();
     renderJobs();
-
-    // Start reconciliation poller to make UI authoritative even if events are missed
-    const ids = (body.jobIds || []).map((j) => j.jobId).filter(Boolean);
-    startReconcile(ids);
-  } catch (err) {
-    els.previewMeta.textContent = `Error: ${err.message}`;
-    logLine(`❌ Network error: ${esc(err.message)}`, 'failed');
-    setStep(0);
+    void poll(current);
+  } catch {
+    finishWithout('Offline', 'The demo server cannot be reached. Check your connection and forge again.');
   }
 }
 
@@ -666,255 +678,45 @@ async function forgeSprite() {
 // Event Handling
 // ═══════════════════════════════════════════════════════════════════════════
 
-function handleSpooledEvent(evt) {
-  const type = evt.type;
-  const data = evt.data || {};
-  const meta = evt.meta || {};
-  
-  // Normalize event type to lowercase dotted format
-  const normalizedType = normalizeEventType(type);
-  const statusFromPayload = normalizeStatus(data.status);
-  const retryFromPayload = data.retryCount ?? data.retry_count ?? null;
+/** One event of one of our jobs. `data.status` is the job's status after it. */
+function handleSpooledEvent({ type, data }) {
+  // Not of this forge, or late: the sprite is there already.
+  const job = jobs.get(data.jobId);
+  if (!job || sprite) return;
+  if (typeof data.retryCount === 'number') job.retryCount = data.retryCount;
+  const status = normalizeStatus(data.status);
 
-  // Spooled WebSocket uses enum variant names (e.g. JobStatusChange) which we normalize to `job.status.change`.
-  // This event is the primary way we see "processing → pending" (retry scheduled) and other transitions.
-  if (normalizedType === 'job.status.change' || normalizedType === 'job.status') {
-    const newStatusRaw = data.new_status ?? data.newStatus ?? data.new ?? null;
-    const oldStatusRaw = data.old_status ?? data.oldStatus ?? data.old ?? null;
-    const newStatus = normalizeStatus(newStatusRaw);
-    const oldStatus = normalizeStatus(oldStatusRaw);
-
-    if (jobs.has(data.jobId) && newStatus) {
-      const job = jobs.get(data.jobId);
-      // Don't regress a completed job
-      if (job.status !== 'completed') {
-        job.status = newStatus;
-      }
-      if (typeof retryFromPayload === 'number') job.retryCount = retryFromPayload;
-      updateStats();
-      renderJobs();
-
-      // Keep the log compact; only log meaningful transitions
-      if (oldStatus && oldStatus !== newStatus) {
-        const label = meta.key || job.key || data.jobId?.slice(0, 8) || '?';
-        logLine(statusTransitionLine(label, oldStatus, newStatus), 'info');
-      }
-
-      if (newStatus === 'processing') {
-        setStep(3);
-        els.previewStatus.textContent = 'Processing…';
-      }
-      if (newStatus === 'completed') {
-        setStep(4);
-      }
-
-      // Make the "assemble" phase obvious (non-technical users look at the preview first)
-      if (job.key === 'assemble') {
-        // Get expected frame count from tracked jobs
-        const frameCount = [...jobs.values()].filter(j => j.key.startsWith('frame-')).length || 8;
-        
-        if (newStatus === 'processing') {
-          els.previewStatus.textContent = 'Assembling…';
-          els.previewMeta.textContent = 'Combining all frames into the final sprite…';
-          setStep(5); // Step 5 = Assemble is now active
-          updateProgress(frameCount, frameCount, 'assembling');
-        }
-        if (newStatus === 'pending' && oldStatus === 'processing') {
-          els.previewStatus.textContent = 'Assemble retry scheduled…';
-        }
-        if (newStatus === 'completed') {
-          setStep(5);
-          // Mark step 5 as completed
-          if (els.steps[4]) els.steps[4].classList.add('completed');
-        }
-      }
-    }
-    return;
+  if (type === 'job.status_changed') {
+    const to = normalizeStatus(data.newStatus);
+    if (job.status !== 'completed') job.status = to;
+    logLine(statusTransitionLine(job.key, normalizeStatus(data.oldStatus), to), 'info');
   }
 
-  if (normalizedType === 'job.created') {
-    if (jobs.has(data.jobId)) {
-      const job = jobs.get(data.jobId);
-      job.status = statusFromPayload || 'pending';
-      job.queueName = data.queueName;
-      if (typeof retryFromPayload === 'number') job.retryCount = retryFromPayload;
-      renderJobs();
-      updateStats();
-    }
-  }
-
-  if (normalizedType === 'job.started') {
-    if (jobs.has(data.jobId)) {
-      const job = jobs.get(data.jobId);
-      // Only update if not already completed (events can arrive out of order)
-      if (job.status !== 'completed') {
-        job.status = statusFromPayload || 'processing';
-        if (typeof retryFromPayload === 'number') job.retryCount = retryFromPayload;
-        renderJobs();
-        setStep(3);
-        els.previewStatus.textContent = 'Processing…';
-      }
-      updateStats();
-    }
-    logLine(`⚙️ Processing: <code>${esc(meta.key || data.jobId?.slice(0, 8))}</code>`, 'info');
-  }
-
-  if (normalizedType === 'job.failed') {
-    // Get the retry count from the server (snake_case or camelCase)
-    const serverRetryCount = data.retry_count ?? data.retryCount ?? 0;
-    
-    if (jobs.has(data.jobId)) {
-      const job = jobs.get(data.jobId);
-      // Only update if not already completed
-      if (job.status !== 'completed') {
-        job.status = statusFromPayload || 'failed';
-        job.retryCount = Number(serverRetryCount) || 0;
-        renderJobs();
-        updateStats();
-      }
-    }
-    
-    const willRetry = data.willRetry !== false && data.will_retry !== false;
+  if (type === 'job.failed') {
+    if (job.status !== 'completed') job.status = status;
+    const willRetry = status !== 'failed';
     logLine(
-      jobFailedLine({
-        key: meta.key,
-        error: data.error || data.reason,
-        retryCount: serverRetryCount,
-        willRetry,
-      }),
+      jobFailedLine({ key: job.key, error: data.error, retryCount: data.retryCount, willRetry }),
       willRetry ? 'retry' : 'failed'
     );
   }
 
-  if (normalizedType === 'job.completed') {
-    // CRITICAL: Only process events for jobs that belong to the CURRENT forge.
-    // Without this check, stale events from a previous (retrying) forge could
-    // overwrite the current sprite with old data (different palette, etc.).
-    if (!jobs.has(data.jobId)) {
-      // This event is from a previous forge or unknown job - ignore it
-      console.log('[sprite] Ignoring stale job.completed event:', {
-        jobId: data.jobId,
-        kind: data.result?.kind,
-        seed: data.result?.seed,
-        paletteName: data.result?.paletteName,
-      });
+  if (type === 'job.completed') {
+    job.status = 'completed';
+    if (data.result?.kind === 'frame') {
+      const { frameIndex, frameCount, pixels, palette } = data.result;
+      framePixels.set(frameIndex, pixels);
+      currentPaletteColors ??= palette;
+      els.previewMeta.textContent = `Frame ${framePixels.size}/${frameCount} ready`;
+      logLine(`✅ Frame ${frameIndex + 1}/${frameCount} completed`, 'completed');
+    }
+    if (data.result?.kind === 'sprite') {
+      finishWithSprite(data.result);
       return;
     }
-    
-    const job = jobs.get(data.jobId);
-    job.status = 'completed';
-    if (typeof retryFromPayload === 'number') job.retryCount = retryFromPayload;
-    renderJobs();
-    updateStats();
-    
-    setStep(4);
-
-    if (data.result && data.result.kind === 'frame') {
-      framePixels.set(data.result.frameIndex, data.result.pixels);
-      
-      // Capture palette from first frame result (all frames use same palette)
-      if (!currentPaletteColors && data.result.palette) {
-        currentPaletteColors = data.result.palette;
-      }
-      
-      // Mark the corresponding frame job as completed by matching frame index
-      const frameKey = `frame-${data.result.frameIndex}`;
-      for (const [, j] of jobs) {
-        if (j.key === frameKey && j.status !== 'completed') {
-          j.status = 'completed';
-        }
-      }
-      
-      const done = framePixels.size;
-      const total = data.result.frameCount;
-      
-      // If we have ALL frames, mark any remaining frame jobs as completed
-      // This handles cases where events were missed but frames were actually processed
-      if (done === total) {
-        for (const [, j] of jobs) {
-          if (j.key.startsWith('frame-') && j.status !== 'completed') {
-            j.status = 'completed';
-          }
-        }
-      }
-      
-      updateStats();
-      renderJobs();
-      
-      els.previewMeta.textContent = `Frame ${done}/${total} ready`;
-      if (done < total) {
-        els.previewStatus.textContent = `⏳ ${done}/${total} frames`;
-      } else {
-        els.previewStatus.textContent = `✓ ${done}/${total} frames`;
-      }
-      updateProgress(done, total, 'frames');
-      logLine(`✅ Frame ${data.result.frameIndex + 1}/${total} completed`, 'completed');
-    }
-
-    if (data.result && data.result.kind === 'sprite') {
-      // Prevent duplicate sprite events from overwriting (should only happen once)
-      if (sprite && sprite.frames?.length) {
-        console.log('[sprite] Ignoring duplicate sprite event (already have sprite):', {
-          existingSeed: sprite.seed,
-          incomingSeed: data.result.seed,
-        });
-        return;
-      }
-      console.log('[sprite] Setting sprite from event:', {
-        jobId: data.jobId,
-        seed: data.result.seed,
-        paletteName: data.result.paletteName,
-        palettePreview: data.result.palette?.slice(0, 3),
-        frameCount: data.result.frameCount,
-      });
-      sprite = {
-        seed: data.result.seed,
-        animation: data.result.animation,
-        frameCount: data.result.frameCount,
-        width: data.result.width,
-        height: data.result.height,
-        palette: data.result.palette,
-        frames: data.result.frames,
-      };
-      
-      // Mark ALL jobs as completed since the sprite is done
-      // This handles cases where some events were missed
-      for (const [, j] of jobs) {
-        j.status = 'completed';
-      }
-      
-      // Explicitly mark assemble job by key (in case jobId didn't match)
-      for (const [, j] of jobs) {
-        if (j.key === 'assemble') {
-          j.status = 'completed';
-        }
-      }
-      
-      updateStats();
-      renderJobs();
-      
-      els.previewMeta.textContent = `Done! ${sprite.frameCount} frames • ${sprite.palette.length} colors`;
-      els.previewStatus.textContent = '✅ Complete!';
-      enableDownloadIfReady();
-
-      // Paint immediately on arrival instead of waiting for the next rAF tick,
-      // so the new sprite (new palette, new motion) is on screen at once even if
-      // rAF is currently throttled.
-      paintPreview();
-
-      // Mark step 5 as completed (all steps done)
-      setStep(5);
-      if (els.steps[4]) els.steps[4].classList.add('completed');
-      
-      // Show complete progress
-      updateProgress(sprite.frameCount, sprite.frameCount, 'complete');
-      
-      logLine(`🎉 <span class="event-completed"><strong>SPRITE COMPLETE!</strong></span> ${sprite.frameCount} frames assembled`, 'completed');
-
-      // Once complete, stop reconciliation polling
-      stopReconcile();
-    }
   }
+
+  showPipeline();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1048,7 +850,10 @@ function initUi() {
   });
 
   const runForge = () => {
-    forgeSprite().catch((e) => logLine(`Error: ${esc(e.message)}`, 'failed'));
+    forgeSprite().catch((e) => {
+      console.error(e);
+      finishWithout('Error', 'Something went wrong on this page. Forge again.');
+    });
   };
 
   // Enter in the name field must not submit (reload) the page. This used to be

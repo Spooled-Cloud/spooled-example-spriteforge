@@ -9,7 +9,7 @@ resources:
 nameSuffix: -dev
 
 labels:
-  - includeSelectors: true
+  - includeTemplates: true
     pairs:
       environment: development
 

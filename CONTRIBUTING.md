@@ -10,7 +10,7 @@ Please be respectful and constructive in all interactions. We're building someth
 
 ### Prerequisites
 
-- Node.js 20+
+- Node.js 22+
 - A Spooled Cloud API key (get one at [dashboard.spooled.cloud](https://dashboard.spooled.cloud))
 - Docker (optional, for container testing)
 
@@ -60,15 +60,14 @@ chore: update dependencies
 ### Code Style
 
 - Use ES modules (`.mjs` files)
-- 2-space indentation
-- Single quotes for strings
-- No semicolons (we use the no-semi style)
+- 2-space indentation, semicolons
+- Double quotes in `server/` and `test/`, single quotes in `public/`
 - Descriptive variable names
 - No inline `<script>`, `style="..."` attributes or `on...=` handlers in `public/`: the server's Content-Security-Policy blocks them (`npm test` checks). Add listeners in `public/app.js` instead.
 
 ### Testing Your Changes
 
-1. **Syntax checks**: Run `npm run check:syntax` (the same source check CI runs)
+1. **Checks**: Run `npm run check:syntax` and `npm test` (CI runs both)
 2. **Local testing**: Run `npm run dev` and test in a browser (`dev` and `start` currently run the same server; there is no file watcher)
 3. **Docker testing**: Run `docker compose up --build`
 4. **Chaos mode**: Set the chaos slider to 30%+ to exercise retry behavior

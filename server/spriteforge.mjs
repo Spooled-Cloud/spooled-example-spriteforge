@@ -29,6 +29,8 @@ export const PALETTES = [
   },
 ];
 
+export const ANIMATIONS = ['walk', 'idle', 'dance'];
+
 export function getPaletteByName(name) {
   const p = PALETTES.find((x) => x.name === name);
   return p ?? PALETTES[0];

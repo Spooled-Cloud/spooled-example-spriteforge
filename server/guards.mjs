@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import net from "node:net";
 import path from "node:path";
 
 /** Session ids are minted by the browser (crypto.randomUUID) or the server. */
@@ -83,32 +84,139 @@ export function featureDisabledInfo(err) {
   };
 }
 
-/**
- * Client IP for rate limiting. With `trustProxy` (default, for Cloudflare /
- * ingress deployments) the proxy headers win; without it only the socket
- * address counts, so a directly exposed server cannot be told a fake IP.
- */
-export function getClientIp(req, trustProxy = true) {
-  const header = (name) => {
-    const v = req.headers[name];
-    if (Array.isArray(v)) return v[0];
-    if (typeof v === "string" && v.length > 0) return v;
-    return null;
-  };
+/** The eight groups of an IPv6 address, or null when it is none. */
+function ipv6Groups(ip) {
+  if (!net.isIPv6(ip)) return null;
+  // URL writes every IPv6 address in one canonical form.
+  const canonical = new URL(`http://[${ip.split("%")[0]}]`).hostname.slice(1, -1);
+  const [head, tail] = canonical.split("::");
+  const left = head ? head.split(":") : [];
+  if (tail === undefined) return left;
+  const right = tail ? tail.split(":") : [];
+  return [...left, ...Array(8 - left.length - right.length).fill("0"), ...right];
+}
 
-  let ip = null;
-  if (trustProxy) {
-    const xff = header("x-forwarded-for");
-    ip =
-      header("cf-connecting-ip") ||
-      header("x-real-ip") ||
-      (xff ? xff.split(",")[0].trim() : null);
+/** `raw` as an IP address (::ffff:1.2.3.4 as 1.2.3.4), or null when it is none. */
+export function parseIp(raw) {
+  const ip = typeof raw === "string" ? raw.trim() : "";
+  if (net.isIPv4(ip)) return ip;
+  const groups = ipv6Groups(ip);
+  if (!groups) return null;
+  if (groups.slice(0, 5).every((g) => g === "0") && groups[5] === "ffff") {
+    const bytes = groups.slice(6).flatMap((g) => {
+      const n = parseInt(g, 16);
+      return [n >> 8, n & 255];
+    });
+    return bytes.join(".");
   }
-  ip = ip || req.socket?.remoteAddress || "unknown";
+  return ip.toLowerCase();
+}
 
-  // Normalize IPv6-mapped IPv4 addresses (e.g. ::ffff:127.0.0.1)
-  if (typeof ip === "string" && ip.startsWith("::ffff:")) ip = ip.slice(7);
-  return ip;
+/**
+ * What the limits count as one visitor. An IPv6 connection comes with a whole
+ * /64 network (2^64 addresses), so the network counts, not the address.
+ */
+export function addressKey(ip) {
+  const groups = ipv6Groups(ip);
+  return groups ? `${groups.slice(0, 4).join(":")}::/64` : ip;
+}
+
+const PRIVATE_NETWORKS = new net.BlockList();
+for (const [address, prefix] of [
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.168.0.0", 16],
+]) {
+  PRIVATE_NETWORKS.addSubnet(address, prefix, "ipv4");
+}
+PRIVATE_NETWORKS.addAddress("::1", "ipv6");
+PRIVATE_NETWORKS.addSubnet("fc00::", 7, "ipv6");
+PRIVATE_NETWORKS.addSubnet("fe80::", 10, "ipv6");
+
+/** True for loopback, private and link-local addresses: where a proxy sits. */
+export function isPrivateAddress(ip) {
+  return PRIVATE_NETWORKS.check(
+    ip.split("%")[0],
+    net.isIPv6(ip) ? "ipv6" : "ipv4",
+  );
+}
+
+/**
+ * The visitor's address in one proxy header. Every proxy appends to a list
+ * (X-Forwarded-For) and the client may send the beginning of it, so the last
+ * public address is the one to believe.
+ */
+function addressInHeader(value) {
+  const list = String(value ?? "")
+    .split(",")
+    .map(parseIp)
+    .filter(Boolean);
+  return list.findLast((ip) => !isPrivateAddress(ip)) ?? list.at(-1) ?? null;
+}
+
+const PROXY_HEADERS = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"];
+
+/**
+ * Client IP for the limits. A proxy header counts only when it can come from a
+ * proxy: `header` (TRUSTED_CLIENT_IP_HEADER) names the one your proxy always
+ * sets; without a name the usual ones count, but only on a connection from a
+ * private address. A visitor who connects directly cannot choose an address.
+ */
+export function getClientIp(req, trustProxy = true, header = "") {
+  const peer = parseIp(req.socket?.remoteAddress);
+  if (trustProxy && (header || !peer || isPrivateAddress(peer))) {
+    for (const name of header ? [header] : PROXY_HEADERS) {
+      const ip = addressInHeader(req.headers[name]);
+      if (ip) return ip;
+    }
+  }
+  return peer ?? "unknown";
+}
+
+/** TRUSTED_CLIENT_IP_HEADER as Node spells header names; blank means none. */
+export function parseHeaderName(raw) {
+  const v = String(raw ?? "").trim().toLowerCase();
+  return /^[a-z0-9-]+$/.test(v) ? v : "";
+}
+
+/** True for a request the page of another site makes in a visitor's browser. */
+function isCrossSite(headers) {
+  const site = headers["sec-fetch-site"];
+  if (site) return site !== "same-origin";
+  // Older browsers and plain HTTP send no Sec-Fetch-Site; programs no Origin.
+  if (!headers.origin) return false;
+  try {
+    return new URL(headers.origin).host !== headers.host;
+  } catch {
+    return true; // "null": a sandboxed frame or a local file
+  }
+}
+
+/**
+ * Why a request to the API is refused, or null. Without this any web page could
+ * make its visitors forge sprites here or hold live streams open, each from an
+ * address of their own.
+ */
+export function apiProblem(method, headers) {
+  if (isCrossSite(headers)) {
+    return {
+      status: 403,
+      error: "cross_site",
+      message: "Open the demo itself: other websites cannot use it from their pages",
+    };
+  }
+  const type = String(headers["content-type"] ?? "").split(";")[0].trim();
+  if (method === "POST" && type.toLowerCase() !== "application/json") {
+    return {
+      status: 415,
+      error: "json_required",
+      message: "Send Content-Type: application/json",
+    };
+  }
+  return null;
 }
 
 /** True when `full` is `base` itself or lives below it (separator-aware). */

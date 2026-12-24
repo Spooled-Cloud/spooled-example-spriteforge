@@ -30,9 +30,17 @@ data:
   # Job retention (hours until demo jobs expire)
   JOB_RETENTION_HOURS: "24"
 
+  # Limits for all visitors together: sprites at the same time, jobs in 24
+  # hours. On a Starter plan: "5" and "8000".
+  MAX_ACTIVE_FORGES: "16"
+  MAX_FORGE_JOBS_PER_DAY: "50000"
+
   # Proxy, live connections, worker ids (the app's own defaults; blank = default)
-  # TRUST_PROXY: on behind the ingress; "false" if the pod is reachable directly.
+  # Whose address the per-visitor limits count. ingress-nginx always sets
+  # X-Real-IP itself and passes every other header on as the client sent it.
+  # Behind Cloudflare as well: "cf-connecting-ip".
   TRUST_PROXY: "true"
+  TRUSTED_CLIENT_IP_HEADER: "x-real-ip"
   # SSE streams per process / per client IP (per-IP is generous: shared NAT).
   MAX_SSE_CLIENTS: "500"
   MAX_SSE_PER_IP: "30"

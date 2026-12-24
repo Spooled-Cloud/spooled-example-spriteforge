@@ -16,9 +16,12 @@ export function statusTransitionLine(label, oldStatus, newStatus) {
   return `🔁 Status: <code>${esc(label)}</code> ${esc(oldStatus)} → <strong>${esc(newStatus)}</strong>`;
 }
 
-/** "FAILED frame-3 — <error> (retry #2)" for a job.failed event. */
+/**
+ * "FAILED frame-3 — <error> (retry #2)" for a job.failed event. `retryCount`
+ * already counts the retry that comes now.
+ */
 export function jobFailedLine({ key, error, retryCount, willRetry }) {
-  const attempt = (Number(retryCount) || 0) + 1;
+  const attempt = Number(retryCount) || 1;
   return (
     `${willRetry ? '🔄' : '❌'} <span class="event-${willRetry ? 'retry' : 'failed'}">FAILED</span> ` +
     `<code>${esc(key || '?')}</code> — ${esc(error || 'unknown error')}` +

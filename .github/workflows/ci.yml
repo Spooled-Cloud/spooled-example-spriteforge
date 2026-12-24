@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 env:
-  NODE_VERSION: "22"
+  NODE_VERSION: "26"
   REGISTRY: ghcr.io
   IMAGE_NAME: spooled-cloud/spooled-example-spriteforge
 
@@ -23,14 +23,17 @@ jobs:
     name: Lint & Validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
 
       - run: npm ci
+
+      # Known flaws in what the image ships stop a release.
+      - run: npm audit --omit=dev --audit-level=high
 
       - name: Verify release tag matches version sources
         if: startsWith(github.ref, 'refs/tags/v')
@@ -74,7 +77,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
 
@@ -91,9 +94,9 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # Only a release moves "latest": that is what deployments pull.
           tags: |
             type=sha,prefix=
-            type=raw,value=latest
           # Custom labels win over the generated ones: the version label is
           # the application version, not the short sha tag.
           labels: |
@@ -114,20 +117,6 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: false
 
-  # Security scan
-  security:
-    name: Security Scan
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: "fs"
-          scan-ref: "."
-          severity: "CRITICAL,HIGH"
-          exit-code: "0"
-
   # Tagged releases
   release:
     name: Docker Release
@@ -138,7 +127,7 @@ jobs:
       contents: write # Needed for creating releases
       packages: write # Needed for pushing Docker images
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
 
@@ -150,8 +139,8 @@ jobs:
 
       - id: version
         run: |
-          echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          echo "NUMBER=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+          echo "VERSION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          echo "NUMBER=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
 
       # The tag image used to be built without labels, so the published image
       # carried no org.opencontainers.image.revision / version / source.

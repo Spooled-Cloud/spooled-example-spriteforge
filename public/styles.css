@@ -518,6 +518,7 @@ a:hover {
 }
 
 .stage {
+  scroll-margin: 7rem 0 5rem; /* the fixed bars at the top and, on phones, the bottom */
   order: 1;
   display: flex;
   flex-direction: column;
@@ -734,6 +735,7 @@ a:hover {
   padding: 0.5rem 0.65rem;
   border-radius: var(--r-sm);
   background: rgba(12, 18, 16, 0.92);
+  color: #e9edf4; /* on the stage, which is dark in both themes */
   border: 1px solid var(--border);
   text-align: center;
   backdrop-filter: blur(6px);
@@ -741,7 +743,7 @@ a:hover {
 
 .preview-progress.complete {
   border-color: color-mix(in srgb, var(--ok) 50%, var(--border));
-  color: var(--ok);
+  color: #3dba8a;
   background: color-mix(in srgb, var(--ok) 12%, rgba(12, 18, 16, 0.92));
 }
 

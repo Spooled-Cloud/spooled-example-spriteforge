@@ -6,14 +6,14 @@ metadata:
 
 namespace: spooled-example-spriteforge
 
+# Not in the selectors: a Deployment cannot change its selector any more.
 labels:
-  - includeSelectors: true
+  - includeTemplates: true
     pairs:
       app.kubernetes.io/part-of: spooled-cloud
       app.kubernetes.io/managed-by: kustomize
       app.kubernetes.io/name: spooled-example-spriteforge
       app.kubernetes.io/component: example
-      app.kubernetes.io/version: "1.0.17"
 
 resources:
   - namespace.yaml
@@ -22,6 +22,3 @@ resources:
   - deployment.yaml
   - service.yaml
   - ingress.yaml
-  - hpa.yaml
-  - pdb.yaml
-

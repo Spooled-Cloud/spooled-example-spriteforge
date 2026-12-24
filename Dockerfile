@@ -4,7 +4,7 @@
 # ═══════════════════════════════════════════════════════════════════════════
 
 # Build stage
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /app
 
@@ -12,7 +12,7 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 
 # Install dependencies
-RUN npm ci --no-audit --no-fund
+RUN npm ci --omit=dev --no-audit --no-fund
 
 # Copy source files
 COPY . .
@@ -21,7 +21,7 @@ COPY . .
 # Production stage
 # ═══════════════════════════════════════════════════════════════════════════
 
-FROM node:22-alpine AS production
+FROM node:26-alpine AS production
 
 WORKDIR /app
 

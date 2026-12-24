@@ -1,20 +1,23 @@
 {
   "name": "spooled-example-spriteforge",
-  "version": "1.0.25",
+  "version": "1.0.26",
   "private": true,
   "type": "module",
   "description": "SpriteForge: an animated pixel-sprite generator powered by Spooled (jobs + workflows + workers + realtime)",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.1"
   },
   "scripts": {
     "dev": "node server/server.mjs",
     "start": "node server/server.mjs",
-    "check:syntax": "node --check server/server.mjs && node --check server/guards.mjs && node --check server/worker-supervisor.mjs && node --check server/spriteforge.mjs && node --check public/app.js && node --check public/log-format.js",
+    "check:syntax": "node --check server/server.mjs && node --check server/guards.mjs && node --check server/limits.mjs && node --check server/forges.mjs && node --check server/realtime.mjs && node --check server/schedule.mjs && node --check server/worker-supervisor.mjs && node --check server/spriteforge.mjs && node --check public/app.js && node --check public/log-format.js",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@spooled/sdk": "^1.4.1"
+    "@spooled/sdk": "^1.8.0"
+  },
+  "devDependencies": {
+    "ws": "^8.23.4"
   }
 }

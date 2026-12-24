@@ -22,7 +22,8 @@
 #   SPRITEFORGE_IMAGE       - Docker image (default: ghcr.io/spooled-cloud/spooled-example-spriteforge:latest)
 #   SPOOLED_BASE_URL        - Backend API URL
 #   SPOOLED_WS_URL          - WebSocket URL
-#   TRUST_PROXY, MAX_SSE_CLIENTS, MAX_SSE_PER_IP, WORKER_ID_PREFIX,
+#   MAX_ACTIVE_FORGES, MAX_FORGE_JOBS_PER_DAY, JOB_RETENTION_HOURS,
+#   TRUST_PROXY, TRUSTED_CLIENT_IP_HEADER, MAX_SSE_CLIENTS, MAX_SSE_PER_IP, WORKER_ID_PREFIX,
 #   WORKER_SHUTDOWN_TIMEOUT_MS, CONTENT_SECURITY_POLICY - passed through;
 #     blank (unset) = the app default
 #   SOURCE_COMMIT / IMAGE_DIGEST - optional /health identity overrides only;
@@ -74,11 +75,17 @@ services:
       # Job Retention (for cleanup)
       JOB_RETENTION_HOURS: ${JOB_RETENTION_HOURS:-24}
 
+      # Limits for all visitors together (blank = 16 sprites at the same time and
+      # 50000 jobs in 24 hours; on a Starter plan set 5 and 8000)
+      MAX_ACTIVE_FORGES: ${MAX_ACTIVE_FORGES:-}
+      MAX_FORGE_JOBS_PER_DAY: ${MAX_FORGE_JOBS_PER_DAY:-}
+
       # Proxy, live connections, worker ids (blank = the app's own default, so a
       # stack that does not set them behaves exactly as before)
-      # TRUST_PROXY: default on (this stack sits behind Cloudflare Tunnel); set
-      #   false/0/no/off only if the port is exposed without a proxy.
+      # Whose address the per-visitor limits count: the header Cloudflare always
+      # overwrites. With another proxy in front, name the header that one sets.
       TRUST_PROXY: ${TRUST_PROXY:-}
+      TRUSTED_CLIENT_IP_HEADER: ${TRUSTED_CLIENT_IP_HEADER:-cf-connecting-ip}
       # SSE streams per process / per client IP (defaults 500 / 30; the per-IP
       # cap is generous because many visitors share one NAT address).
       MAX_SSE_CLIENTS: ${MAX_SSE_CLIENTS:-}

@@ -89,7 +89,7 @@ In Cloudflare Zero Trust dashboard:
 
 ## Kubernetes
 
-Kubernetes manifests using Kustomize, with probes, resource limits, ingress/TLS integration, a PodDisruptionBudget, and a deliberately single-replica HPA.
+Kubernetes manifests using Kustomize, with probes, resource limits and ingress/TLS integration, for one replica.
 
 ### Directory Structure
 
@@ -98,11 +98,9 @@ k8s/
 ├── base/
 │   ├── configmap.yaml
 │   ├── deployment.yaml
-│   ├── hpa.yaml
 │   ├── ingress.yaml
 │   ├── kustomization.yaml
 │   ├── namespace.yaml
-│   ├── pdb.yaml
 │   ├── secrets.yaml.template
 │   ├── service.yaml
 │   └── serviceaccount.yaml
@@ -139,6 +137,15 @@ kubectl rollout status deployment/spooled-example-spriteforge \
   --namespace spooled-example-spriteforge
 ```
 
+After a change of the ConfigMap restart the pod: `kubectl rollout restart deployment/spooled-example-spriteforge --namespace spooled-example-spriteforge`.
+
+**Upgrading from 1.0.25 or older:** the version used to be part of the Deployment's selector, which Kubernetes does not let anybody change, so delete the Deployment once before you apply, together with the two objects that are gone:
+
+```bash
+kubectl delete deployment,hpa,pdb spooled-example-spriteforge \
+  --namespace spooled-example-spriteforge
+```
+
 ### 3. Verify Deployment
 
 ```bash
@@ -164,7 +171,7 @@ The included Ingress manifest expects:
 - **cert-manager** with a `letsencrypt-prod` ClusterIssuer
 - DNS A/CNAME record pointing `example.spooled.cloud` to your ingress
 
-The production overlay intentionally remains at one replica: both the Deployment and HPA are pinned to `1`. The application keeps SSE clients and job/session routing in process memory, so raising the replica count without sticky routing and shared state can lose or misroute updates.
+The Deployment intentionally remains at one replica, so there is no autoscaler and no PodDisruptionBudget (a budget for a single pod blocks `kubectl drain`). The application keeps SSE clients and job/session routing in process memory, so raising the replica count without sticky routing and shared state can lose or misroute updates.
 
 ---
 
@@ -298,7 +305,17 @@ The Compose files and the Kubernetes ConfigMap pass these through; a blank (or u
 | `WORKER_SHUTDOWN_TIMEOUT_MS` | `20000`       | How long SIGTERM lets running jobs finish before they are aborted and failed; Compose sets `stop_grace_period: 30s` (Docker's default is 10 s)  |
 | `MAX_SSE_CLIENTS`            | `500`         | Max concurrent `/api/events` streams per process (503 `sse_capacity`)                                |
 | `MAX_SSE_PER_IP`             | `30`          | Max concurrent `/api/events` streams per client IP (429 `sse_per_ip_limit`); generous because many visitors share one NAT address |
-| `TRUST_PROXY`                | `true`        | Trust `cf-connecting-ip` / `x-real-ip` / `x-forwarded-for`; `false`, `0`, `no` or `off` if the port is exposed directly |
+| `TRUSTED_CLIENT_IP_HEADER`   | blank         | The header that holds the visitor's address: the one your proxy always overwrites. `cf-connecting-ip` behind Cloudflare (set in `docker-compose.prod.yml`), `x-real-ip` behind ingress-nginx (set in the ConfigMap). Blank: `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for` count, but only on a connection from a private address |
+| `TRUST_PROXY`                | `true`        | `false`, `0`, `no` or `off` ignores all of these headers: for a port that visitors reach without a proxy (`docker-compose.yml` sets that) |
+
+### Optional - Limits for all visitors
+
+| Variable                 | Default | Description |
+| ------------------------ | ------- | ----------- |
+| `MAX_ACTIVE_FORGES`      | `16`    | Sprites in the making at the same time (503 `busy`). A visitor who already has one gets another only while less than half of the places are taken. Starter plan: `5` |
+| `MAX_FORGE_JOBS_PER_DAY` | `50000` | Jobs that visitors may create in 24 hours (503 `budget_used`); one visitor may use a tenth (429 `share_used`). Half is there at once, the rest comes in over the day. Starter plan: `8000`, which leaves room for the schedule |
+
+See "Many Visitors" in the [README](README.md#many-visitors).
 
 ### Optional - Security headers
 
@@ -314,16 +331,18 @@ The Kubernetes ingress no longer adds its own copy of these headers (it used to 
 
 | Variable                   | Default                     | Description                              |
 | -------------------------- | --------------------------- | ---------------------------------------- |
-| `ENABLE_PUBLIC_SCHEDULE`   | `true`                      | Enable "Sprite of the Minute"            |
-| `PUBLIC_SCHEDULE_NAME`     | `spriteforge-public-sprite` | Idempotent schedule lookup name          |
+| `ENABLE_PUBLIC_SCHEDULE`   | `true`                      | Enable "Sprite of the Minute". `false` pauses the schedule in Spooled at the next start, `true` starts it again |
+| `PUBLIC_SCHEDULE_NAME`     | `spriteforge-public-sprite` | The schedule is found by this name       |
 | `PUBLIC_SCHEDULE_CRON`     | `0 * * * * *`               | Six-field cron expression (every minute) |
 | `PUBLIC_SCHEDULE_TIMEZONE` | `UTC`                       | Timezone                                 |
+
+A changed setting is written to the schedule at the next start. A schedule that you pause in the dashboard stays paused.
 
 ### Optional - Cleanup
 
 | Variable              | Default | Description                                                           |
 | --------------------- | ------- | --------------------------------------------------------------------- |
-| `JOB_RETENTION_HOURS` | `24`    | Hours until interactive workflow jobs reach their explicit expiration |
+| `JOB_RETENTION_HOURS` | `24`    | Hours until jobs that never started expire, and until jobs that failed for good are purged |
 
 ### Optional - Production Compose
 
@@ -334,7 +353,7 @@ The Kubernetes ingress no longer adds its own copy of these headers (it used to 
 | `SOURCE_COMMIT`           | *(image bake)*                                             | Optional override for `/health` `app.commit`. **Omit in Portainer** so the CI-baked image `ENV SOURCE_COMMIT` wins. Do not default compose to `unknown` — that clobbers the bake. |
 | `IMAGE_DIGEST`            | empty                                                      | Optional immutable digest for `/health` `app.imageDigest` after deploy tooling resolves it. Omit unless set intentionally. |
 
-> **Retention note:** SpriteForge sets `expiresAt` on interactive workflow jobs. The Spooled backend checks cleanup every five minutes; pending, scheduled, failed, and dead-letter jobs can be removed after explicit expiration, while completed/cancelled jobs and completed/failed/cancelled workflows follow organization retention limits.
+> **Retention note:** finished jobs and workflows follow the retention of the organization (Enterprise: 90 days), which only the operator of the Spooled server can change (`job_retention_days`). On a public demo set it to a day or two. See "Job Cleanup" in the [README](README.md#job-cleanup).
 
 ---
 
@@ -357,17 +376,17 @@ Release-facing documentation and image examples are additional review surfaces, 
 - `package.json` declares the SDK range SpriteForge is tested against.
 - `package-lock.json` records the exact SDK package resolved and reproduced by `npm ci`.
 
-At the current documented state, `package.json` declares `@spooled/sdk` as `^1.4.1` and `package-lock.json` resolves the SDK to exactly `1.4.1` (since SpriteForge `1.0.25`; `1.4.1` raises the `@grpc/grpc-js` floor past GHSA-m9gg-hp2v-232j); `npm ci` reproduces that resolution. Do not go below `1.3.0`: it drains workers on `stop()`, retries acks, never retries plan-quota 429s and keeps the realtime JWT off the REST bearer. `1.4.0` adds that per-second rate-limit 429s no longer open the client's circuit breaker. The SDK version is **not** required to equal the SpriteForge application version, and a release must not update it merely to create numerical equality.
+`package.json` declares the range and `package-lock.json` the exact version that `npm ci` installs. Do not go below `1.7.0`: the server uses `jobs.batchStatus()`, typed realtime events and the graceful `stop()` of the workers, and is tested with that version. The SDK version is **not** required to equal the SpriteForge application version, and a release must not update it merely to create numerical equality.
 
 ### CI and image publication model
 
 `.github/workflows/ci.yml` runs on pull requests, pushes to `main`, and `v*` tag pushes:
 
-- `check` installs with `npm ci`, runs the tag-only application-version assertion when applicable, and checks server JavaScript syntax.
-- Main pushes that pass `check` publish multi-architecture `linux/amd64` and `linux/arm64` images tagged `latest` and with the short source commit SHA; images bake `SOURCE_COMMIT=${{ github.sha }}` for `/health` identity.
+- `check` installs with `npm ci`, runs the tag-only application-version assertion when applicable, checks the JavaScript syntax and runs `npm test`.
+- Main pushes that pass `check` publish multi-architecture `linux/amd64` and `linux/arm64` images tagged with the short source commit SHA; images bake `SOURCE_COMMIT=${{ github.sha }}` for `/health` identity.
 - Tag pushes that pass `check` publish the literal release tag, refresh `latest`, and create a GitHub Release.
 - Every published image (main and tag) carries OCI labels: `org.opencontainers.image.revision` (the commit), `org.opencontainers.image.version` (the application version: the `package.json` version on main, the tag without its `v` on a release), `org.opencontainers.image.source` (the repository) and title, description, url, vendor and licenses. The `Dockerfile` sets them from the `SOURCE_COMMIT` and `APP_VERSION` build arguments and `docker/metadata-action` sets the same revision and version, so `docker image inspect` identifies an image without running it. Before 1.0.23 the tag build set no labels.
-- The filesystem Trivy scan is currently non-blocking (`exit-code: 0`) and should be recorded as such rather than described as a release gate.
+- `check` also runs `npm audit --omit=dev --audit-level=high`: a known high or critical flaw in a library the image ships stops the image and the release.
 
 Main publication remains independent of the tag-only assertion. A workflow run and GHCR image prove artifact publication, not deployment to `example.spooled.cloud`, Docker Compose, Kubernetes, or another platform.
 
@@ -382,7 +401,7 @@ This checklist is advisory evidence tracking. Items may be marked `N/A`, or an e
 - [ ] Search README, deployment guidance, image examples, and release links for stale concrete application versions.
 - [ ] Record the declared `@spooled/sdk` range and exact lock resolution; review SDK release notes and compatibility relevant to workers, workflows, schedules, REST, and realtime usage.
 - [ ] Do not require the SDK and application versions to match numerically; record why the locked SDK is retained or changed.
-- [ ] Run `npm ci` and `npm run check:syntax`.
+- [ ] Run `npm ci`, `npm run check:syntax`, `npm test` and `npm audit --omit=dev --audit-level=high`.
 - [ ] Build the Docker image and verify its health check locally when Docker is available.
 - [ ] Confirm no secret-bearing `.env` file or generated local artifact is staged.
 
@@ -428,8 +447,9 @@ This checklist is advisory evidence tracking. Items may be marked `N/A`, or an e
 ```bash
 curl http://localhost:3000/health
 # Returns 200 while fewer than three consecutive periodic Spooled API checks have failed
-# AND the frames and assemble workers are running; 503 (ok: false, missingWorkers) otherwise.
-# The JSON includes API/circuit-breaker status plus session, job, workflow, and cleanup counters.
+# (one every 30 seconds) AND the frames and assemble workers are running; 503 (ok: false,
+# missingWorkers) otherwise. The JSON includes API/circuit-breaker status plus session, job,
+# workflow, and cleanup counters. Reasons of failures are in the log only, the answer is public.
 
 curl -I http://localhost:3000/health
 # HEAD answers like GET (same status and headers, no body), for monitors that probe with HEAD.
@@ -448,8 +468,10 @@ The container includes a built-in health check:
 
 The deployment includes:
 
-- **Liveness probe**: `/health`
-- **Readiness probe**: `/health`
+- **Liveness probe**: `/livez`
+- **Readiness probe**: `/livez`
+
+`/livez` answers as long as the process runs. `/health` is for monitoring: it also turns `503` when the Spooled API is away or the plan refuses a worker, and then a restart does not help, while the page still tells visitors what is wrong.
 
 ### Logs
 
@@ -505,7 +527,7 @@ fly logs
 1. **API Key**: Never expose in browser; stays server-side
 2. **Dedicated Org**: Use separate organization for public demo
 3. **Plan Limits**: Set job/workflow limits to prevent abuse
-4. **Rate Limiting**: The app has in-memory per-IP limits for forge and reconciliation requests; add reverse-proxy limits for stronger or multi-replica enforcement.
+4. **Rate Limiting**: The app limits what one visitor and all visitors together can start (see "Optional - Limits for all visitors"). The counters are in memory; a proxy in front can add its own.
 5. **Security Headers**: The app sends `X-Frame-Options: DENY`, `nosniff`, a `Referrer-Policy`, a `Permissions-Policy` and a `Content-Security-Policy` on every response (see "Optional - Security headers"); keep a proxy in front from adding conflicting copies, and set HSTS there.
 
 ---
@@ -514,4 +536,3 @@ fly logs
 
 - [GitHub Issues](https://github.com/spooled-cloud/spooled-example-spriteforge/issues)
 - [Spooled Documentation](https://spooled.cloud/docs)
-- [Spooled Discord](https://discord.gg/spooled)

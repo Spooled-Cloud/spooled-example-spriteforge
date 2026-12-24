@@ -16,6 +16,7 @@ export const TEST_API_KEY = "sp_test_dummy_key_0000";
 
 const APP_ENV_KEYS = [
   "TRUST_PROXY",
+  "TRUSTED_CLIENT_IP_HEADER",
   "MAX_SSE_CLIENTS",
   "MAX_SSE_PER_IP",
   "WORKER_ID_PREFIX",
@@ -72,9 +73,9 @@ export async function startApp(apiUrl, extraEnv = {}) {
       await fetch(`${base}/health`);
       break;
     } catch (e) {
-      if (Date.now() > end) {
+      if (Date.now() > end || child.exitCode !== null) {
         child.kill();
-        throw e;
+        throw new Error(`the server did not start:\n${output}`, { cause: e });
       }
       await new Promise((r) => setTimeout(r, 100));
     }
@@ -82,7 +83,11 @@ export async function startApp(apiUrl, extraEnv = {}) {
   return {
     base,
     port,
+    pid: child.pid,
     logs: () => output,
+    signal: (name) => child.kill(name),
+    /** Resolves with the exit code, or the signal that ended the process. */
+    exited: new Promise((resolve) => child.once("exit", (code, signal) => resolve(code ?? signal))),
     health: async () => {
       const r = await fetch(`${base}/health`);
       return { status: r.status, body: await r.json() };

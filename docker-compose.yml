@@ -10,8 +10,6 @@
 #
 # ═══════════════════════════════════════════════════════════════════════════
 
-version: "3.8"
-
 services:
   spriteforge:
     build:
@@ -55,10 +53,17 @@ services:
       # Optional - Job retention (for cleanup)
       - JOB_RETENTION_HOURS=${JOB_RETENTION_HOURS:-24}
 
+      # Optional - Limits for all visitors together (blank = 16 and 50000; on a
+      # Starter plan set 5 and 8000)
+      - MAX_ACTIVE_FORGES=${MAX_ACTIVE_FORGES:-}
+      - MAX_FORGE_JOBS_PER_DAY=${MAX_FORGE_JOBS_PER_DAY:-}
+
       # Optional - Proxy, live connections, worker ids (blank = app default)
-      # TRUST_PROXY defaults to on; set false/0/no/off when this port is
-      # reachable without a proxy in front.
-      - TRUST_PROXY=${TRUST_PROXY:-}
+      # The port above is reached without a proxy, so headers that name another
+      # client address are ignored. Behind a proxy: TRUST_PROXY=true, and name
+      # the header it always sets in TRUSTED_CLIENT_IP_HEADER.
+      - TRUST_PROXY=${TRUST_PROXY:-false}
+      - TRUSTED_CLIENT_IP_HEADER=${TRUSTED_CLIENT_IP_HEADER:-}
       # SSE streams per process / per client IP (defaults 500 / 30; the per-IP
       # cap is generous because many visitors share one NAT address).
       - MAX_SSE_CLIENTS=${MAX_SSE_CLIENTS:-}

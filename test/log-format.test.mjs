@@ -30,7 +30,7 @@ test("job.failed log line escapes the key and the error text", () => {
   const html = jobFailedLine({
     key: PAYLOAD,
     error: `<script>alert(1)</script> ${PAYLOAD}`,
-    retryCount: 1,
+    retryCount: 2,
     willRetry: true,
   });
   assert.ok(!html.includes("<img"), html);
@@ -66,7 +66,7 @@ test("app.js builds the job.failed and status lines with the escaping helpers", 
   assert.match(APP_JS, /import \{[^}]*jobFailedLine[^}]*\} from '\.\/log-format\.js'/);
   assert.match(APP_JS, /import \{[^}]*statusTransitionLine[^}]*\} from '\.\/log-format\.js'/);
   assert.ok(APP_JS.includes("jobFailedLine({"));
-  assert.ok(APP_JS.includes("statusTransitionLine(label, oldStatus, newStatus)"));
+  assert.ok(APP_JS.includes("statusTransitionLine(job.key, "));
   assert.ok(!/<code>\$\{meta\.key/.test(APP_JS), "raw meta.key in a log line");
   assert.ok(!/\$\{data\.error/.test(APP_JS), "raw data.error in a log line");
   assert.ok(!/\$\{oldStatus\}|\$\{newStatus\}/.test(APP_JS), "raw status in a log line");

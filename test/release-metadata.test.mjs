@@ -45,7 +45,7 @@ test("CI passes the commit and version to both image builds and labels both", ()
     assert.match(step, /org\.opencontainers\.image\.version=\$\{\{ steps\.[a-z]+\.outputs\.(VERSION|NUMBER) \}\}/);
   }
   // The tag build's version label is the number (1.0.23), not the tag (v1.0.23).
-  assert.match(ci, /echo "NUMBER=\$\{GITHUB_REF#refs\/tags\/v\}" >> \$GITHUB_OUTPUT/);
+  assert.match(ci, /echo "NUMBER=\$\{GITHUB_REF#refs\/tags\/v\}" >> "\$GITHUB_OUTPUT"/);
 });
 
 test("package.json and package-lock.json agree on the application version", () => {
@@ -54,4 +54,31 @@ test("package.json and package-lock.json agree on the application version", () =
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[""].version, pkg.version);
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+});
+
+test("Kubernetes: no label in a selector that a release or an overlay changes", () => {
+  for (const file of ["base", "overlays/production", "overlays/development"]) {
+    assert.doesNotMatch(read(`k8s/${file}/kustomization.yaml`), /includeSelectors: true|commonLabels|version:\s*"?\d+\.\d+/, file);
+  }
+});
+
+test("Kubernetes: an outage of the API neither restarts the pod nor takes the page away", () => {
+  const probes = read("k8s/base/deployment.yaml").match(/Probe:\n\s+httpGet:\n\s+path: \S+/g);
+  assert.equal(probes.length, 2);
+  for (const probe of probes) assert.match(probe, /path: \/livez$/);
+});
+
+test("CI: only a release moves the tag that deployments pull, and every check counts", () => {
+  const ci = read(".github/workflows/ci.yml");
+  const main = ci.slice(ci.indexOf("\n  docker:"), ci.indexOf("\n  release:"));
+  assert.doesNotMatch(main, /value=latest|:latest/);
+  assert.match(ci.slice(ci.indexOf("\n  release:")), /:latest/);
+  assert.doesNotMatch(ci, /exit-code: "0"|continue-on-error/);
+  assert.match(ci, /npm audit --omit=dev --audit-level=high/);
+});
+
+test("the image and CI run the same version of Node.js", () => {
+  const images = [...read("Dockerfile").matchAll(/^FROM node:(\d+)-alpine/gm)].map((m) => m[1]);
+  const [, ci] = /NODE_VERSION: "(\d+)"/.exec(read(".github/workflows/ci.yml"));
+  assert.deepEqual(images, [ci, ci]);
 });

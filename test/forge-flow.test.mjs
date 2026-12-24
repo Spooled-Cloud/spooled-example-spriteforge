@@ -140,25 +140,23 @@ test("an explicit WORKER_ID_PREFIX is used as given", async () => {
   assert.deepEqual(ids, ["my-demo-assemble", "my-demo-frames", "my-demo-public"]);
 });
 
-// TRUST_PROXY: "false" was the only spelling that turned it off.
-async function secondDistinctIpIsAdmitted(trustProxy) {
-  const env = { MAX_SSE_PER_IP: "1" };
-  if (trustProxy !== undefined) env.TRUST_PROXY = trustProxy;
+/** One live stream per visitor is allowed: does a second address get one too? */
+async function secondIsAdmitted(firstHeaders, secondHeaders, env = {}) {
   // no API needed for the event stream
-  const app = await startApp("http://127.0.0.1:9", env);
+  const app = await startApp("http://127.0.0.1:9", { MAX_SSE_PER_IP: "1", ...env });
   const open = [];
   try {
     const first = new AbortController();
     open.push(first);
     const a = await fetch(`${app.base}/api/events`, {
-      headers: { "cf-connecting-ip": "203.0.113.1" },
+      headers: firstHeaders,
       signal: first.signal,
     });
     assert.equal(a.status, 200);
     const second = new AbortController();
     open.push(second);
     const b = await fetch(`${app.base}/api/events`, {
-      headers: { "cf-connecting-ip": "203.0.113.2" },
+      headers: secondHeaders,
       signal: second.signal,
     });
     return b.status === 200;
@@ -167,6 +165,14 @@ async function secondDistinctIpIsAdmitted(trustProxy) {
     app.stop();
   }
 }
+
+const cf = (ip) => ({ "cf-connecting-ip": ip });
+const secondDistinctIpIsAdmitted = (trustProxy) =>
+  secondIsAdmitted(
+    cf("203.0.113.1"),
+    cf("203.0.113.2"),
+    trustProxy === undefined ? {} : { TRUST_PROXY: trustProxy },
+  );
 
 test("TRUST_PROXY default trusts the proxy header (distinct client IPs are admitted)", async () => {
   assert.equal(await secondDistinctIpIsAdmitted(undefined), true);
@@ -177,4 +183,20 @@ test("TRUST_PROXY accepts false / 0 / no / off (trimmed, any case) as off", asyn
   for (const off of ["false", " Off ", "0", "NO"]) {
     assert.equal(await secondDistinctIpIsAdmitted(off), false, `TRUST_PROXY=${JSON.stringify(off)}`);
   }
+});
+
+test("one IPv6 connection is one visitor, whichever of its addresses it uses", async () => {
+  assert.equal(await secondIsAdmitted(cf("2001:db8:1:2::1"), cf("2001:db8:1:2:aaaa::9")), false);
+  assert.equal(await secondIsAdmitted(cf("2001:db8:1:2::1"), cf("2001:db8:1:3::1")), true);
+});
+
+test("with TRUSTED_CLIENT_IP_HEADER no other header makes a new visitor", async () => {
+  const env = { TRUSTED_CLIENT_IP_HEADER: "X-Real-IP" };
+  const from = (ip, fake) => ({ "x-real-ip": ip, "cf-connecting-ip": fake });
+  assert.equal(await secondIsAdmitted(from("203.0.113.1", "1.1.1.1"), from("203.0.113.1", "1.1.1.2"), env), false);
+  assert.equal(await secondIsAdmitted(from("203.0.113.1", "1.1.1.1"), from("203.0.113.2", "1.1.1.1"), env), true);
+});
+
+test("a header that holds no address does not make a new visitor", async () => {
+  assert.equal(await secondIsAdmitted(cf("nonsense-1"), cf("nonsense-2")), false);
 });

@@ -4,12 +4,14 @@ import crypto from "node:crypto";
 import path from "node:path";
 
 import {
+  addressKey,
   createSseLimiter,
   defaultWorkerIdPrefix,
   featureDisabledInfo,
   getClientIp,
   isInsideDir,
   normalizeSessionId,
+  parseHeaderName,
   parseIntEnv,
   parseTrustProxy,
   resolveWorkerIdPrefix,
@@ -59,6 +61,49 @@ test("client ip: proxy headers only count when TRUST_PROXY is on", () => {
   };
   assert.equal(getClientIp(req, true), "9.9.9.9");
   assert.equal(getClientIp(req, false), "10.1.1.1");
+});
+
+test("client ip: a visitor without a proxy in front cannot choose an address", () => {
+  const headers = { "cf-connecting-ip": "9.9.9.9", "x-real-ip": "9.9.9.8" };
+  const direct = { headers, socket: { remoteAddress: "203.0.113.7" } };
+  assert.equal(getClientIp(direct), "203.0.113.7");
+  const proxied = { headers, socket: { remoteAddress: "172.18.0.3" } };
+  assert.equal(getClientIp(proxied), "9.9.9.9");
+});
+
+test("client ip: only an address counts, whatever a header says", () => {
+  const socket = { remoteAddress: "10.0.0.2" };
+  for (const junk of ["x".repeat(8000), "", "1.2.3", "9.9.9.9 evil", "<script>"]) {
+    assert.equal(getClientIp({ headers: { "cf-connecting-ip": junk }, socket }), "10.0.0.2");
+  }
+});
+
+test("client ip: the start of X-Forwarded-For comes from the client and is not believed", () => {
+  const socket = { remoteAddress: "10.0.0.2" };
+  const of = (v) => getClientIp({ headers: { "x-forwarded-for": v }, socket });
+  assert.equal(of("1.1.1.1, 203.0.113.7"), "203.0.113.7");
+  assert.equal(of("1.1.1.1, 203.0.113.7, 10.0.0.9"), "203.0.113.7");
+  assert.equal(of("10.0.0.8, 10.0.0.9"), "10.0.0.9");
+});
+
+test("client ip: TRUSTED_CLIENT_IP_HEADER names the only header that counts", () => {
+  const headers = { "cf-connecting-ip": "1.1.1.1", "x-real-ip": "203.0.113.7" };
+  const req = { headers, socket: { remoteAddress: "10.0.0.2" } };
+  assert.equal(getClientIp(req, true, parseHeaderName(" X-Real-IP ")), "203.0.113.7");
+  assert.equal(getClientIp({ ...req, headers: { "cf-connecting-ip": "1.1.1.1" } }, true, "x-real-ip"), "10.0.0.2");
+  assert.equal(getClientIp(req, false, "x-real-ip"), "10.0.0.2");
+  assert.equal(parseHeaderName(undefined), "");
+  assert.equal(parseHeaderName("not a header"), "");
+});
+
+test("limits count an IPv6 network, an IPv4 address and a mapped one as one visitor each", () => {
+  assert.equal(addressKey("2001:db8:1:2::1"), addressKey("2001:0DB8:1:2:ffff:ffff:ffff:ffff"));
+  assert.notEqual(addressKey("2001:db8:1:2::1"), addressKey("2001:db8:1:3::1"));
+  assert.equal(addressKey("fe80::1%en0"), "fe80:0:0:0::/64");
+  assert.equal(addressKey("203.0.113.7"), "203.0.113.7");
+  for (const mapped of ["::ffff:203.0.113.7", "::ffff:cb00:7107"]) {
+    assert.equal(getClientIp({ headers: {}, socket: { remoteAddress: mapped } }), "203.0.113.7");
+  }
 });
 
 test("public dir check is separator-aware", () => {
