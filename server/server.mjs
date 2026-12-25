@@ -153,9 +153,9 @@ function applySecurityHeaders(res) {
 }
 
 // Stable worker ids make a restart an upsert instead of a second row against
-// the plan worker cap. Worker ids are a global primary key across ALL Spooled
-// organizations, so the default prefix is derived from the API key
-// (spriteforge-<8 hex of sha256(key)>), never a shared constant. Run ONE
+// the plan worker cap. The default prefix is derived from the API key
+// (spriteforge-<8 hex of sha256(key)>): before API 0.1.134 all organizations
+// shared the ids, so a shared constant would have been taken. Run ONE
 // replica per prefix (two processes sharing an id would share one worker row).
 const WORKER_ID_PREFIX = resolveWorkerIdPrefix(
   process.env.WORKER_ID_PREFIX,

@@ -301,7 +301,7 @@ The Compose files and the Kubernetes ConfigMap pass these through; a blank (or u
 
 | Variable                     | Default       | Description                                                                                          |
 | ---------------------------- | ------------- | ---------------------------------------------------------------------------------------------------- |
-| `WORKER_ID_PREFIX`           | `spriteforge-<8 hex of sha256(SPOOLED_API_KEY)>` | Stable worker ids `<prefix>-frames/-assemble/-public`; one replica per prefix. Worker ids are global across organizations, so leave it blank unless you need a fixed name (on a `409` the worker registers without an id) |
+| `WORKER_ID_PREFIX`           | `spriteforge-<8 hex of sha256(SPOOLED_API_KEY)>` | Stable worker ids `<prefix>-frames/-assemble/-public`; one replica per prefix. Leave it blank unless you need a fixed name |
 | `WORKER_SHUTDOWN_TIMEOUT_MS` | `20000`       | How long SIGTERM lets running jobs finish before they are aborted and failed; Compose sets `stop_grace_period: 30s` (Docker's default is 10 s)  |
 | `MAX_SSE_CLIENTS`            | `500`         | Max concurrent `/api/events` streams per process (503 `sse_capacity`)                                |
 | `MAX_SSE_PER_IP`             | `30`          | Max concurrent `/api/events` streams per client IP (429 `sse_per_ip_limit`); generous because many visitors share one NAT address |

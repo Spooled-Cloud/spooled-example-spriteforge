@@ -44,8 +44,7 @@ data:
   # SSE streams per process / per client IP (per-IP is generous: shared NAT).
   MAX_SSE_CLIENTS: "500"
   MAX_SSE_PER_IP: "30"
-  # Blank = spriteforge-<hash of the API key> (worker ids are global across
-  # organizations). One replica per prefix.
+  # Blank = spriteforge-<hash of the API key>. One replica per prefix.
   WORKER_ID_PREFIX: ""
   # Ms running jobs may finish after SIGTERM (Kubernetes waits 30 s).
   WORKER_SHUTDOWN_TIMEOUT_MS: "20000"

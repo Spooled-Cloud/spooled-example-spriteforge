@@ -52,10 +52,10 @@ export function startRetryDelayMs(
 }
 
 /**
- * True when the API refused a caller-supplied worker id: worker ids are a
- * global primary key, so an id held by another organization answers 409
- * (message "This worker_id cannot be used: ..."; older builds said "Worker ID
- * already in use"). Registering without an id gets a generated one.
+ * True when the API refused a caller-supplied worker id. Before 0.1.134 all
+ * organizations shared the ids, and one held by another answered 409 (message
+ * "This worker_id cannot be used: ..."; older builds said "Worker ID already in
+ * use"). Registering without an id gets a generated one.
  */
 export function isWorkerIdUnavailable(err) {
   if (!err) return false;

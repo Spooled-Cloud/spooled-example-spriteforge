@@ -47,8 +47,8 @@ export function parseIntEnv(raw, fallback, min = 1) {
 }
 
 /**
- * Worker ids are a global primary key across organizations, so the default
- * prefix must differ per organization: derive it from the API key (8 hex of
+ * Before API 0.1.134 all organizations shared the worker ids, so the default
+ * prefix has to differ per organization: derive it from the API key (8 hex of
  * its sha256, never the key itself). Two apps with different keys can never
  * collide; a restart with the same key reuses its rows.
  */

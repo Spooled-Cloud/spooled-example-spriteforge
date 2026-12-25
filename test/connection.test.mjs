@@ -33,7 +33,6 @@ test("events come again after the API was away, once each", async () => {
     onEvent: (e) => events.push(e.data.jobId),
     onState: (s) => states.push(s),
     log: quiet,
-    replaceMs: 2500,
   });
   stoppers.push(() => connection.stop());
   await waitUntil(() => states.at(-1) === "connected", { every: 20 });
@@ -53,41 +52,36 @@ test("events come again after the API was away, once each", async () => {
   assert.deepEqual(events, ["before", "after"]);
 });
 
-test("a connection that hangs is replaced, and stop() ends it for good", async () => {
-  const made = [];
-  const client = {
-    realtime: async () => {
-      const rt = {
-        disconnected: 0,
-        onStateChange: (f) => (rt.state = f),
-        onEvent: (f) => (rt.event = f),
-        connect: () => new Promise(() => {}),
-        disconnect: () => rt.disconnected++,
-      };
-      made.push(rt);
-      return rt;
-    },
-  };
+test("a server that starts while the API is away gets its events later", async () => {
+  const first = await startMockSpooled();
+  const port = first.port;
+  const client = clientOf(first);
+  await first.close();
   const events = [];
-  const connection = keepRealtime({ client, onEvent: (e) => events.push(e), log: quiet, replaceMs: 30 });
-  await waitUntil(() => made.length === 2, { every: 5 });
-  assert.equal(made[0].disconnected, 1);
+  const connection = keepRealtime({ client, onEvent: (e) => events.push(e.data.jobId), log: quiet });
+  stoppers.push(() => connection.stop());
+  await new Promise((r) => setTimeout(r, 300)); // the first attempt is refused
 
-  made[1].state("connected");
-  made[0].event("from the old one");
-  made[1].event("from the new one");
-  await new Promise((r) => setTimeout(r, 100));
-  assert.equal(made.length, 2, "a connection that is up stays");
-  assert.deepEqual(events, ["from the new one"]);
-
-  made[0].state("connected"); // the old one got through after all
-  assert.equal(made[0].disconnected, 2);
+  const mock = await startMockSpooled({ port });
+  stoppers.push(() => mock.close());
+  await waitUntil(() => mock.sockets.size > 0, { ms: 15_000, every: 50 });
+  mock.publish("JobCompleted", { job_id: "later", queue_name: "q" });
+  await waitUntil(() => events.length > 0, { every: 20 });
+  assert.deepEqual(events, ["later"]);
 
   connection.stop();
-  assert.equal(made[1].disconnected, 1);
-  made[1].state("disconnected");
-  await new Promise((r) => setTimeout(r, 100));
-  assert.equal(made.length, 2);
+  await waitUntil(() => mock.sockets.size === 0, { every: 20 });
+});
+
+test("stop() before the connection exists ends it for good", async () => {
+  let connected = 0;
+  let give;
+  const client = { realtime: () => new Promise((r) => (give = r)) };
+  const connection = keepRealtime({ client, onEvent() {}, log: quiet });
+  connection.stop();
+  give({ onStateChange() {}, onEvent() {}, connect: async () => void connected++, disconnect() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(connected, 0);
 });
 
 // ---- schedule ------------------------------------------------------------------------
