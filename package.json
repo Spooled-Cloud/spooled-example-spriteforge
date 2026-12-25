@@ -1,6 +1,6 @@
 {
   "name": "spooled-example-spriteforge",
-  "version": "1.0.28",
+  "version": "1.0.29",
   "private": true,
   "type": "module",
   "description": "SpriteForge: an animated pixel-sprite generator powered by Spooled (jobs + workflows + workers + realtime)",
@@ -15,7 +15,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@spooled/sdk": "^1.9.1"
+    "@spooled/sdk": "^1.9.2"
   },
   "devDependencies": {
     "ws": "^8.23.4"

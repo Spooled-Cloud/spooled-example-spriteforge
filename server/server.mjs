@@ -911,6 +911,17 @@ function forgeParams(body) {
   };
 }
 
+/** Whether `created` is what the API answers when it has created a workflow. */
+function isWorkflow(created) {
+  return (
+    typeof created?.workflowId === "string" &&
+    created.workflowId !== "" &&
+    Array.isArray(created.jobIds) &&
+    created.jobIds.length > 0 &&
+    created.jobIds.every((job) => typeof job?.jobId === "string" && typeof job.key === "string")
+  );
+}
+
 async function handleForge(req, res) {
   const visitor = visitorOf(req);
   const body = await readJson(req);
@@ -1038,11 +1049,15 @@ async function handleForge(req, res) {
         seed,
       },
     });
+    // A web page with status 200 comes from a proxy: nothing was created.
+    if (!isWorkflow(created)) {
+      throw new SpooledError("The answer names no workflow and no jobs", 200, "INVALID_RESPONSE");
+    }
+    forgeBook.add(created, { sessionId, release: place.release });
   } catch (err) {
     place.release({ unused: true });
     throw err;
   }
-  forgeBook.add(created, { sessionId, release: place.release });
 
   // Update stats
   stats.totalWorkflows++;

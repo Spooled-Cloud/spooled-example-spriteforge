@@ -34,6 +34,7 @@ function sortKeys(v) {
  *  - silent: no realtime events
  *  - retryMs: how long a failed job waits for its next attempt
  *  - quota: creating a workflow answers 429 QUOTA_EXCEEDED
+ *  - created: creating a workflow creates none and answers 200 with this text
  */
 export async function startMockSpooled(options = {}) {
   const state = {
@@ -43,6 +44,7 @@ export async function startMockSpooled(options = {}) {
     down: false,
     hold: false,
     quota: false,
+    created: null,
     silent: false,
     retryMs: 50,
   };
@@ -172,6 +174,10 @@ export async function startMockSpooled(options = {}) {
             plan: "free",
             upgrade_to: "starter",
           });
+        }
+        if (state.created !== null) {
+          res.writeHead(200, { "content-type": state.created.startsWith("<") ? "text/html" : "application/json" });
+          return res.end(state.created);
         }
         if (state.quota) {
           return json(429, { error: "limit_exceeded", code: "QUOTA_EXCEEDED", message: "workflows limit reached (5/5)" });

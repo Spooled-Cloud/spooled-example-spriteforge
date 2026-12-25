@@ -20,7 +20,7 @@ async function boot(mockOptions = {}, env = {}) {
 before(async () => {
   ({ mock, app } = await boot());
 });
-beforeEach(() => Object.assign(mock.state, { down: false, hold: false, quota: false, silent: false }));
+beforeEach(() => Object.assign(mock.state, { down: false, hold: false, quota: false, created: null, silent: false }));
 after(async () => {
   for (const stop of stoppers) await stop();
 });
@@ -195,6 +195,21 @@ test("a limit of the plan and an outage are told in plain words, without interna
   assert.equal(down.body.error, "api_unavailable");
   assert.match(down.body.message, /cannot reach Spooled right now/);
   assert.ok(!/maintenance|breaker/i.test(JSON.stringify(down.body)));
+});
+
+test("an answer that is no workflow is an outage and holds no place", async () => {
+  const { mock: m, app: one } = await boot({}, { MAX_ACTIVE_FORGES: "1" });
+  const v = await visitor({ on: one });
+  for (const answer of ["<h1>Maintenance</h1>", "{}", '{"workflow_id":"w","job_ids":[]}', '{"workflow_id":"w","job_ids":[{"key":"assemble"}]}']) {
+    m.state.created = answer;
+    const { status, body } = await v.forge();
+    assert.equal(status, 503, answer);
+    assert.equal(body.error, "api_unavailable", answer);
+    assert.equal((await one.health()).body.stats.activeForges, 0, answer);
+  }
+  m.state.created = null;
+  assert.equal((await v.forge()).status, 200, "the only place is free");
+  assert.equal((await one.health()).body.stats.activeForges, 1);
 });
 
 test("workflows an earlier run left behind are cancelled at the start, others are not", async () => {
