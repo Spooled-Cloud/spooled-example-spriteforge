@@ -67,12 +67,15 @@ export function createForgeBook({
         setStatus(job, row ? row.status : "cancelled", row?.retryCount);
       }
     }
+    let unread;
     for (const forge of unfinished()) {
       const missing = forge.jobs.filter((j) => j.status === "completed" && !j.result);
-      await Promise.all(missing.map(loadResult));
+      // A result that cannot be read holds up neither the other sprites nor the deadline.
+      for (const { reason } of await Promise.allSettled(missing.map(loadResult))) unread ??= reason;
       settle(forge);
       if (!forge.ended && now() - forge.createdAt > deadlineMs) await giveUp(forge);
     }
+    if (unread) throw unread;
   }
 
   /** A sprite nobody waits for any more must not hold up the others. */
@@ -85,6 +88,8 @@ export function createForgeBook({
       if (![400, 404, 409].includes(err?.statusCode)) return;
     }
     for (const job of forge.jobs) setStatus(job, "cancelled");
+    const last = forge.jobs.at(-1);
+    if (last.status === "completed") last.result ??= {}; // it could not be read
     settle(forge);
   }
 

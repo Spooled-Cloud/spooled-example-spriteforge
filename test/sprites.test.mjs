@@ -248,3 +248,27 @@ test("a sprite that is not done in time is cancelled and gives its place back", 
   assert.equal(book.forget(0), 2);
   book.stop();
 });
+
+test("a sprite whose result cannot be read ends at the deadline and does not hold up the others", async () => {
+  const released = [];
+  const book = createForgeBook({
+    refreshMs: 5,
+    deadlineMs: 60,
+    log: { warn() {} },
+    client: {
+      jobs: {
+        batchStatus: async (ids) => ids.map((id) => ({ id, status: "completed", retryCount: 0 })),
+        get: async (id) => {
+          if (id.startsWith("lost")) throw Object.assign(new Error("not found"), { statusCode: 404 });
+          return { result: { kind: "sprite" } };
+        },
+      },
+      workflows: { cancel: async () => { throw Object.assign(new Error("already completed"), { statusCode: 409 }); } },
+    },
+  });
+  for (const id of ["lost", "good"]) {
+    book.add({ workflowId: id, jobIds: [{ jobId: `${id}-a`, key: "assemble" }] }, { sessionId: "s", release: () => released.push(id) });
+  }
+  await waitUntil(() => released.length === 2, { ms: 3000, every: 5 }).finally(() => book.stop());
+  assert.deepEqual(released, ["good", "lost"]);
+});
